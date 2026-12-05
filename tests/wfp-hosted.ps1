@@ -39,9 +39,11 @@ function Wait-For([string]$what, [scriptblock]$condition) {
     throw "Timed out waiting for $what."
 }
 
-function Start-TestProcess([string]$file, [string[]]$arguments) {
+function Start-TestProcess([string]$file, [string[]]$arguments, [string]$stderr) {
     $argsQuoted = $arguments | ForEach-Object { '"' + $_ + '"' }
-    $p = Start-Process -FilePath $file -ArgumentList $argsQuoted -WorkingDirectory $work -WindowStyle Hidden -PassThru
+    $redirect = @{}
+    if ($stderr) { $redirect.RedirectStandardError = $stderr }
+    $p = Start-Process -FilePath $file -ArgumentList $argsQuoted -WorkingDirectory $work -WindowStyle Hidden -PassThru @redirect
     $processes.Add($p)
     return $p
 }
@@ -92,7 +94,6 @@ function Start-ProfileTunnel([bool]$missing) {
     $config = $vpn.GetMethod('BuildProfileConfig', $flags).Invoke($null, $argsForConfig) | ConvertFrom-Json -AsHashtable
     $config.log.output = Join-Path $work "app-profiles-$missing.log"
     $config.inbounds[0].route_address = $hostRoutes
-    $config.route.auto_detect_interface = $false
     # Local echo peers stand in for external routes. Keep the generated match, order and reject rules.
     $config.outbounds = @(@{ type = 'direct'; tag = 'direct' }, @{ type = 'direct'; tag = 'proxy' })
     if (!$missing) {
@@ -107,10 +108,14 @@ function Start-ProfileTunnel([bool]$missing) {
     $config | ConvertTo-Json -Depth 25 | Set-Content -LiteralPath $file -Encoding utf8NoBOM
     & $core check -c $file
     if ($LASTEXITCODE -ne 0) { throw 'Invalid launcher-generated app profile configuration' }
-    $p = Start-TestProcess $core @('run','-c',$file)
+    $stderr = Join-Path $work "app-profiles-$missing.stderr"
+    $p = Start-TestProcess $core @('run','-c',$file) $stderr
     foreach ($route in $hostRoutes) {
         Wait-For "$interface profile route $route" {
-            if ($p.HasExited) { throw "Profile core exited: $(Get-Content -LiteralPath $config.log.output -Tail 10 -ErrorAction SilentlyContinue)" }
+            if ($p.HasExited) {
+                $detail = Get-Content -LiteralPath $stderr,$config.log.output -Tail 15 -ErrorAction SilentlyContinue
+                throw "Profile core exited with code $($p.ExitCode): $($detail -join [Environment]::NewLine)"
+            }
             Get-NetRoute -InterfaceAlias $interface -DestinationPrefix $route -ErrorAction SilentlyContinue
         }
     }
