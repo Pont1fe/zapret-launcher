@@ -242,6 +242,10 @@ try {
     $cfg.VpnKillSwitch = $true
     Call 'RefreshVpnKillScope'
     Check 'пустая защита предлагает выбрать приложения' $w.FindName('VpnKillScope').Text 'Выберите программы для защиты.'
+    $missingExe = Join-Path $work 'AppMoved.exe'
+    $cfg.VpnProtectedApps.Add($missingExe)
+    Check 'отсутствующий exe отображается как недоступный для защиты' (Call 'VpnProtectionStatus') 'Файлы защищённых программ не найдены. Укажите актуальные пути к .exe.'
+    $cfg.VpnProtectedApps.Clear()
     $claudePath = Join-Path $work 'Claude.exe'
     Copy-Item -LiteralPath (Join-Path $work 'ZapretLauncher.exe') -Destination $claudePath
     $cfg.VpnProtectedApps.Add($claudePath)

@@ -166,14 +166,26 @@ jobs:
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: powershell
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $tag = $env:GITHUB_REF_NAME
           $notes = 'RELEASE_NOTES.md'
           if (Test-Path release-notes.md) { $notes = 'release-notes.md' }
-          gh release create '${{ github.ref_name }}' dist/ZapretLauncherSetup.exe dist/ZapretLauncher.exe --title 'Zapret Launcher ${{ github.ref_name }}' --notes-file $notes --latest
-          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          $assets = @('dist/ZapretLauncherSetup.exe', 'dist/ZapretLauncher.exe')
+          $existing = gh release view $tag --json url 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+            gh release edit $tag --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+          } elseif (($existing -join ' ') -match 'release not found|HTTP 404') {
+            gh release create $tag @assets --title "Zapret Launcher $tag" --notes-file $notes --latest
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          } else {
+            throw ($existing -join ' ')
+          }
 
       # ---------- Scoop and winget: manifests with the new installer's SHA256 ----------
       # bucket/ is the Scoop bucket (scoop bucket add zapret-launcher https://github.com/Pont1fe/zapret-launcher);

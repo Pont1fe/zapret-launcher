@@ -1228,7 +1228,7 @@ namespace ZapretLauncher
                 "Не удалось восстановить защиту VPN. Повторите подключение вручную.", "VPN protection could not be restored. Reconnect manually.",
                 "Настройки повреждены. Сбросить настройки и снять защиту VPN?", "Settings are damaged. Reset settings and turn off VPN protection?",
                 "В копию войдут ключи VPN и ссылки подписок. Сохранить файл?", "The backup includes VPN keys and subscription links. Save the file?",
-                "Укажите путь к защищённому приложению.", "Choose a path to the protected app.",
+                "Файлы защищённых программ не найдены. Укажите актуальные пути к .exe.", "Protected app files are missing. Select the current .exe paths.",
                 "Выбрать новый .exe", "Choose a new .exe",
                 "Использовать путь работающей программы?", "Use the path of the running app?",
                 "Обнаружен другой путь к программе", "Different app path detected",

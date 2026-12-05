@@ -351,8 +351,6 @@ namespace ZapretLauncher
             string[] scope = ProtectedVpnPaths(cfg.VpnKillSwitch, profiles);
             bool protect = scope.Length > 0;
             apps = apps.Union(scope, StringComparer.OrdinalIgnoreCase).ToArray();
-            if (cfg.VpnKillSwitch && cfg.VpnProtectedApps.Count > 0 && !protect)
-                throw new InvalidOperationException(T("Укажите путь к защищённому приложению."));
             if (!protect && (VpnFirewall.Enabled || vpnFirewallStartupFailed)) VpnFirewall.Clear();
             if (protect)
             {
@@ -604,8 +602,6 @@ namespace ZapretLauncher
             IEnumerable<VpnAppProfile> profiles = cfg.VpnOn
                 ? (allNetworks ? (IEnumerable<VpnAppProfile>)cfg.VpnAppProfiles : ActiveAppProfiles()) : new VpnAppProfile[0];
             string[] scope = ProtectedVpnPaths(enabled, profiles);
-            if (enabled && cfg.VpnProtectedApps.Count > 0 && scope.Length == 0)
-                throw new InvalidOperationException(T("Укажите путь к защищённому приложению."));
             VpnFirewall.ApplyScoped(scope.Length > 0, 0, scope);
             vpnFirewallStartupFailed = false;
         }
@@ -644,6 +640,8 @@ namespace ZapretLauncher
         {
             if (vpnFirewallStartupFailed && cfg.VpnKillSwitch) return T("Не удалось восстановить защиту VPN. Повторите подключение вручную.");
             if (VpnProtectionBlocking) return T(LockText());
+            if (cfg.VpnKillSwitch && cfg.VpnProtectedApps.Count > 0 && VpnFirewall.AppScope(cfg.VpnProtectedApps).Length == 0)
+                return T("Файлы защищённых программ не найдены. Укажите актуальные пути к .exe.");
             if (VpnFirewall.Enabled)
                 return T("Защита активна для выбранных программ");
             return T(!cfg.VpnKillSwitch ? "Защита выключена" : cfg.VpnProtectedApps.Count == 0 ? "Выберите программы для защиты." : cfg.VpnOn ? "Защита ещё не активна" : "Защита включится при запуске VPN");

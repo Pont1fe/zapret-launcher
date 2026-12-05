@@ -5,6 +5,8 @@
 
 ### 4.1.2 — App routes and Steam / Маршруты приложений и Steam
 
+- VPN connects even when the saved protection list contains outdated executable paths. The launcher flags missing files so you can select the current paths / VPN запускается, даже если в списке защиты есть устаревшие пути. Лаунчер отмечает отсутствующие файлы и предлагает указать актуальные пути к программам.
+
 - Pin a VPN server for each application and check its public IP against the expected address. Connections stop when the pinned server is unavailable / Для приложения можно закрепить VPN-сервер и сверить его внешний IP с ожидаемым. При недоступности закреплённого сервера соединения приостанавливаются.
 - Compare direct and VPN routes for the Steam Store and save the selected route for the current network / Проверка Steam сравнивает доступ к магазину напрямую и через VPN. Выбранный маршрут можно сохранить для текущей сети.
 - The connection log shows the route and rule. The VPN connection and server checks share one core download / Журнал соединений показывает маршрут и правило. Подключение VPN и проверка серверов используют одну загрузку ядра.
