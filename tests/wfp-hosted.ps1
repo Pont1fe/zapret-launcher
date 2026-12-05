@@ -95,6 +95,8 @@ function Start-ProfileTunnel([bool]$missing) {
     $config.log.output = Join-Path $work "app-profiles-$missing.log"
     $config.inbounds[0].route_address = $hostRoutes
     # Local echo peers stand in for external routes. Keep the generated match, order and reject rules.
+    # The fixture probes IP literals and replaces the VPN with local echo peers.
+    $config.dns.servers = @($config.dns.servers | Where-Object tag -eq 'local')
     $config.outbounds = @(@{ type = 'direct'; tag = 'direct' }, @{ type = 'direct'; tag = 'proxy' })
     if (!$missing) {
         $config.outbounds += @{ type = 'direct'; tag = 'app-out-0' }
