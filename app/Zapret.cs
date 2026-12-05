@@ -1,4 +1,4 @@
-// zapret: стратегии, запуск winws, списки, Game Filter, IPSet, установка, обновление и откат
+﻿// zapret: стратегии, запуск winws, списки, Game Filter, IPSet, установка, обновление и откат
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -40,7 +40,12 @@ namespace ZapretLauncher
 
         public static string LocalVersion { get { return VersionOf(Paths.Zapret); } }
 
-        public static Process[] Winws() { return Process.GetProcessesByName("winws"); }
+        internal static Process[] AllWinws() { return Process.GetProcessesByName("winws"); }
+
+        public static Process[] Winws()
+        {
+            return AllWinws().Where(process => Util.ProcessAt(process, Paths.InZapret(@"bin\winws.exe"))).ToArray();
+        }
 
         // Список процессов — дорогой вызов, а Running спрашивают много раз за секунду: ответ живёт 300 мс
         static bool runningCached;
@@ -59,6 +64,7 @@ namespace ZapretLauncher
         // Служба zapret из service.bat (null — не установлена)
         public static ServiceController Service()
         {
+            if (AppVersion.IsTest) return null;
             try
             {
                 ServiceController s = new ServiceController("zapret");
@@ -290,7 +296,7 @@ namespace ZapretLauncher
                 Log.Write("Обход остановлен");
             }
             ResetRunning();
-            if (unloadDriver) await UnloadDriver();
+            if (unloadDriver && AllWinws().Length == 0 && Conflicts.OtherDpiTools().Count == 0) await UnloadDriver();
         }
 
         public static async Task UnloadDriver()
@@ -321,7 +327,7 @@ namespace ZapretLauncher
             if (!fast)
             {
                 // Драйвер от другой установки zapret выгружаем, если им больше никто не пользуется
-                if (Conflicts.ForeignWinDivert() != null && Conflicts.OtherDpiTools().Count == 0)
+                if (Conflicts.ForeignWinDivert() != null && Conflicts.OtherDpiTools().Count == 0 && AllWinws().Length == 0)
                 {
                     Log.Write("Выгружаю драйвер WinDivert от другой установки zapret");
                     await UnloadDriver();
@@ -362,6 +368,7 @@ namespace ZapretLauncher
         // ---------- Установка, обновление, откат ----------
         public static async Task Install(Release release, Config cfg, Func<string, Task> startBypass, System.Threading.CancellationToken cancellation = default(System.Threading.CancellationToken))
         {
+            RecoverInstallation(Paths.Zapret, Paths.Backup);
             Log.Write("Скачиваю " + release.Name + "...");
             if (Directory.Exists(Paths.Temp)) Directory.Delete(Paths.Temp, true);
             Directory.CreateDirectory(Paths.Temp);
@@ -417,8 +424,25 @@ namespace ZapretLauncher
             Log.Write("Установлена версия zapret " + release.Version);
         }
 
+        internal static void RecoverInstallation(string current, string backup)
+        {
+            string held = backup + ".previous";
+            if (!Directory.Exists(current))
+            {
+                string recovery = VersionOf(backup) != null && File.Exists(Path.Combine(backup, @"bin\winws.exe")) ? backup : held;
+                if (VersionOf(recovery) != null && File.Exists(Path.Combine(recovery, @"bin\winws.exe")))
+                {
+                    Directory.Move(recovery, current);
+                    Log.Write("Рабочая папка zapret восстановлена после прерванного обновления");
+                }
+            }
+            if (Directory.Exists(current) && !Directory.Exists(backup) && Directory.Exists(held))
+                Directory.Move(held, backup);
+        }
+
         public static async Task InstallDirectory(string staging, string current, string backup, Func<Task> activate)
         {
+            RecoverInstallation(current, backup);
             string held = backup + ".previous";
             if (Directory.Exists(held))
             {

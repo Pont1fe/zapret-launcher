@@ -1,4 +1,4 @@
-// Telegram: Desktop — локальный MTProto-прокси Flowseal/tg-ws-proxy, Web — записи в hosts и домены в списке обхода
+﻿// Telegram: Desktop — локальный MTProto-прокси Flowseal/tg-ws-proxy, Web — записи в hosts и домены в списке обхода
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -14,7 +14,7 @@ namespace ZapretLauncher
 {
     static class Telegram
     {
-        public static Process[] Proxy() { return Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Paths.TgAsset)); }
+        public static Process[] Proxy() { return Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Paths.TgAsset)).Where(process => Util.ProcessAt(process, Paths.TgExe)).ToArray(); }
         public static bool ProxyRunning { get { return Proxy().Length > 0; } }
 
         public static string ProxyVersion

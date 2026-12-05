@@ -31,7 +31,7 @@ namespace ZapretLauncher
         public static int Best(IList<VpnServer> servers, IDictionary<string, int> pings, int exclude = -1)
         {
             return Enumerable.Range(0, servers.Count)
-                .Where(i => i != exclude && Ping(pings, servers[i]).HasValue && Ping(pings, servers[i]) != -1)
+                .Where(i => i != exclude && !servers[i].MissingFromSubscription && Ping(pings, servers[i]).HasValue && Ping(pings, servers[i]) != -1)
                 .OrderBy(i => Rank(Ping(pings, servers[i]))).ThenBy(i => i)
                 .DefaultIfEmpty(-1).First();
         }

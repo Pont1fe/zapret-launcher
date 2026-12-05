@@ -1,4 +1,4 @@
-// Главное окно: общие поля, запуск, таймер, фоновые проверки, выход. Остальное — в Launcher.*.cs
+﻿// Главное окно: общие поля, запуск, таймер, фоновые проверки, выход. Остальное — в Launcher.*.cs
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -150,7 +150,25 @@ namespace ZapretLauncher
         async Task Startup()
         {
             if (DemoMode) { RefreshVpnUi(); return; }
-            ApplyVpnFirewall(cfg.VpnOn && cfg.VpnKillSwitch);
+            if (Config.Broken)
+            {
+                Log.Write("Настройки повреждены — правила защиты VPN сохранены.");
+                if (OfferAutoRestore()) return;
+                if (Ask(T("Настройки повреждены. Сбросить настройки и снять защиту VPN?"), MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
+                {
+                    cfg.Save();
+                    Restart(false);
+                }
+                else Exit(false);
+                return;
+            }
+            try { ApplyVpnFirewall(cfg.VpnOn && cfg.VpnKillSwitch, true); }
+            catch (Exception e)
+            {
+                vpnFirewallStartupFailed = true;
+                Log.Write("VPN: не удалось восстановить защиту Windows — " + e.Message);
+                Notify("Не удалось восстановить защиту VPN. Повторите подключение вручную.");
+            }
             Log.Write("Лаунчер " + Consts.Version + " запущен" + (autostart ? " (автозапуск)" : ""));
             if (Paths.Root.Any(c => c > 127))
                 Log.Write("Внимание: в пути к лаунчеру есть кириллица или спецсимволы — zapret может работать некорректно. Переместите папку, например, в C:\\ZapretLauncher");
@@ -168,6 +186,8 @@ namespace ZapretLauncher
             await CheckNetwork();
             CheckHosts();
 
+            try { Zapret.RecoverInstallation(Paths.Zapret, Paths.Backup); }
+            catch (Exception e) { Log.Write("Восстановление zapret: " + e.Message); }
             bool installedNow = false;
             if (Zapret.LocalVersion == null)
             {
@@ -177,10 +197,9 @@ namespace ZapretLauncher
             }
             UpdateStrategyList();
             // новая установка, а от прошлой осталась автокопия настроек — предлагаем вернуть
-            // испорченный launcher.json — предлагаем и при автозапуске: иначе ключи VPN пропали бы молча
-            if (Config.Fresh && (!autostart || Config.Broken) && OfferAutoRestore()) return;
-            // до этого момента автокопию не трогаем: свежие настройки затёрли бы старые. После испорченного launcher.json — до перезапуска
-            backupReady = !Config.Broken;
+            if (Config.Fresh && (!autostart || SettingsBackup.Describe(SettingsBackup.AutoFile) != null) && OfferAutoRestore()) return;
+            // Автокопия разрешена после выбора пользователя при восстановлении.
+            backupReady = true;
             AutoBackup();
             // «Что нового» — после обновления лаунчера; новой установке не показываем
             if (cfg.LastSeenVersion != Consts.Version) Icons.RefreshShellIcons();   // новая версия могла принести новый значок
@@ -201,8 +220,12 @@ namespace ZapretLauncher
 
             // Настройки могли измениться между экземплярами лаунчера. Старый туннель их не подтверждает.
             vpnLocked = VpnFirewall.Enabled;
-            if (cfg.VpnOn && CurrentServer != null) await RunBusy(StartVpnOrLock, "VPN…");
-            else if (!cfg.VpnOn) await Vpn.Stop();
+            if (!vpnFirewallStartupFailed && cfg.VpnOn && CurrentServer != null) await RunBusy(StartVpnOrLock, "VPN…");
+            else if (!cfg.VpnOn || vpnFirewallStartupFailed || CurrentServer == null)
+            {
+                try { await Vpn.Stop(); }
+                catch (Exception e) { Log.Write("VPN: " + e.Message); }
+            }
             RefreshVpnUi();
 
             updateTimer = Timer(TimeSpan.FromHours(6), async delegate
@@ -329,7 +352,12 @@ namespace ZapretLauncher
             if (Idle) UpdateTray(); else UpdateUi();
             if (ticking) return;
             ticking = true;
-            try { await Tick(); }
+            try
+            {
+                if (vpnTrialPath != null && DateTime.UtcNow >= vpnTrialUntil) await FinishVpnTrial(false);
+                if (vpnConnShown) RefreshVpnTrial();
+                await Tick();
+            }
             finally { ticking = false; }
         }
 
@@ -356,6 +384,7 @@ namespace ZapretLauncher
                 if (was != vpnRunning) RefreshVpnUi();
                 await VpnHealth();
             }
+            if (vpnRunning && tick % 60 == 7) StartProfileIpCheck();
             if (vpnRunning && !idle && tick % 2 == 0) await UpdateVpnTraffic();
             if (vpnConnShown && !idle && tick % 2 == 1 && E<FrameworkElement>("PageVpn").Visibility == Visibility.Visible) await RefreshConnections();
             // подписка обновляется сама раз в сутки — новые серверы, остаток трафика и срок
@@ -454,6 +483,7 @@ namespace ZapretLauncher
                 await Zapret.Stop(false);
                 await Telegram.StopProxy();
                 await Task.Run(() => VpnFirewall.Clear());
+                Vpn.StopTestCores();
                 await Vpn.Stop();   // VPN тоже выключается вместе с лаунчером; при следующем запуске включится снова, если был включён
             }
             catch (Exception e) { Log.Write("Не удалось остановить обход при выходе: " + e.Message); }

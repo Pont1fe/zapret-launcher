@@ -37,6 +37,12 @@ namespace ZapretLauncher
                 server.Favorite = favorites.Contains(server.Link);
             }
             cfg.VpnServers.InsertRange(index < 0 ? cfg.VpnServers.Count : Math.Min(index, cfg.VpnServers.Count), servers);
+            if (cfg.VpnOn && selected != null && selected.SubscriptionId == Id &&
+                !servers.Any(server => server.Link == selected.Link))
+            {
+                selected.MissingFromSubscription = true;
+                cfg.VpnServers.Insert(Math.Max(0, Math.Min(index, cfg.VpnServers.Count)), selected);
+            }
             Legacy = false;
             cfg.VpnSelected = Selection(cfg.VpnServers, selected);
         }

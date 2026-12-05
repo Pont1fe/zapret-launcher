@@ -93,6 +93,14 @@ namespace ZapretLauncher
                     "Меню на значке в панели задач работает, даже если лаунчер запущен от другой учётной записи",
                     "В журнале видно, сколько серверов подписки пропущено и почему",
                 } },
+            { "4.1.2", new[]
+                {
+                    "Профили приложений закрепляют VPN-сервер и проверяют внешний IP",
+                    "Проверка Steam сравнивает маршруты и сохраняет выбранный для текущей сети",
+                    "Журнал соединений показывает маршрут и правило",
+                    "Подключение и проверка серверов используют одну загрузку ядра VPN",
+                    "Старые профили Wi-Fi нужно привязать к текущей сети",
+                } },
             { "4.1.1", new[]
                 {
                     "Единое исправление соединения: проверка, исправление и повторная проверка с отменой и откатом",
@@ -130,6 +138,7 @@ namespace ZapretLauncher
         // Прошлая версия — из локальной копии (сохраняется при самообновлении) или предыдущий релиз с GitHub
         async Task RollbackLauncherUi()
         {
+            if (AppVersion.IsTest) { Ask("Стабильные обновления недоступны в тестовой сборке."); return; }
             Release remote = null;
             string target = SelfUpdate.PreviousLocal();
             if (target == null)
@@ -186,6 +195,8 @@ namespace ZapretLauncher
                 InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
             };
             if (dlg.ShowDialog(window) != true) return;
+            if (Ask(T("В копию войдут ключи VPN и ссылки подписок. Сохранить файл?"),
+                MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
             try
             {
                 cfg.Save();
@@ -225,6 +236,13 @@ namespace ZapretLauncher
             UpdateTitle();
         }
 
+        async Task StopVpnForCoreUpdate()
+        {
+            if (VpnFirewall.Enabled) ApplyVpnFirewall(cfg.VpnKillSwitch);
+            await Vpn.Stop();
+            vpnRunning = false;
+        }
+
         async Task CheckUpdates(bool quiet, bool allowAuto)
         {
             await UpdateSitePresets(quiet);   // первым: файл с raw.githubusercontent.com, лимиты GitHub API на него не действуют
@@ -262,14 +280,12 @@ namespace ZapretLauncher
                     if (Util.TestNewer(sb.Version, sbLocal) && allowAuto && cfg.AutoUpdate)
                     {
                         bool wasOn = vpnRunning && !AwgDirect;   // туннелю AmneziaWG «весь трафик» обновление sing-box не мешает
-                        if (wasOn) await Vpn.Stop();
-                        await Vpn.Install(sb);
-                        if (wasOn) await StartVpn(true);
+                        await Vpn.Install(sb, wasOn ? (Func<Task>)StopVpnForCoreUpdate : null, wasOn ? (Func<Task>)(() => StartVpn(true)) : null);
                         Log.Write("Ядро VPN обновлено до версии " + sb.Version);
                     }
                     else if (!quiet) Log.Write("Ядро VPN: установлена версия " + sbLocal + (Util.TestNewer(sb.Version, sbLocal) ? ", доступна " + sb.Version : " (последняя)"));
                 }
-                catch (Exception e) { if (!quiet) Log.Write("Ядро VPN: не удалось проверить обновления: " + e.Message); }
+                catch (Exception e) { Log.Write("Ядро VPN: не удалось проверить или применить обновление: " + e.Message); }
             }
             // Xray — только если уже скачан (был сервер с транспортом xhttp)
             string xrLocal = Vpn.XrayVersion;
@@ -281,9 +297,7 @@ namespace ZapretLauncher
                     if (Util.TestNewer(xr.Version.TrimStart('v'), xrLocal))
                     {
                         bool wasOn = vpnRunning && CurrentServer != null && Vpn.NeedsXray(CurrentServer.Link);
-                        if (wasOn) await Vpn.Stop();
-                        await Vpn.InstallXray(xr);
-                        if (wasOn) await StartVpn(true);
+                        await Vpn.InstallXray(xr, wasOn ? (Func<Task>)StopVpnForCoreUpdate : null, wasOn ? (Func<Task>)(() => StartVpn(true)) : null);
                     }
                 }
                 catch (Exception e) { Log.Write("Ядро Xray: не удалось обновить: " + e.Message); }
@@ -299,9 +313,7 @@ namespace ZapretLauncher
                     if (Util.TestNewer(awg.Version, awgLocal) && allowAuto && cfg.AutoUpdate)
                     {
                         bool wasOn = vpnRunning && CurrentServer != null && Awg.IsAwg(CurrentServer.Link);
-                        if (wasOn) await Vpn.Stop();
-                        await Awg.Install(awg);
-                        if (wasOn) await StartVpn(true);
+                        await Awg.Install(awg, wasOn ? (Func<Task>)StopVpnForCoreUpdate : null, wasOn ? (Func<Task>)(() => StartVpn(true)) : null);
                         Log.Write("Ядро AmneziaWG обновлено до версии " + awg.Version);
                     }
                     else if (!quiet) Log.Write("Ядро AmneziaWG: установлена версия " + awgLocal + (Util.TestNewer(awg.Version, awgLocal) ? ", доступна " + awg.Version : " (последняя)"));
@@ -400,6 +412,7 @@ namespace ZapretLauncher
 
         async Task CheckLauncherUpdate(bool quiet, bool install)
         {
+            if (AppVersion.IsTest) return;
             try
             {
                 launcherLatest = await SelfUpdate.Latest(cfg.LauncherRepo);
@@ -419,6 +432,7 @@ namespace ZapretLauncher
         {
             return RunBusy(async () =>
             {
+                if (AppVersion.IsTest) { Ask("Стабильные обновления недоступны в тестовой сборке."); return; }
                 launcherLatest = await SelfUpdate.Latest(cfg.LauncherRepo);
                 if (!Util.TestNewer(launcherLatest.Version, Consts.Version))
                 {
@@ -435,7 +449,7 @@ namespace ZapretLauncher
         // Фоновые обновления — под флагом busy, чтобы сторож не перезапускал обход посреди установки
         async Task<bool> BackgroundUpdate()
         {
-            if (busy) return false;
+            if (busy || vpnTrialPath != null) return false;
             busy = true;
             try { await CheckUpdates(true, true); return true; }
             catch (Exception e) { Log.Write("Не удалось проверить обновления: " + e.Message); return false; }

@@ -3,6 +3,13 @@
 
 ![Zapret Launcher](https://raw.githubusercontent.com/Pont1fe/zapret-launcher/main/docs/screenshots/demo-en.gif)
 
+### 4.1.2 — App routes and Steam / Маршруты приложений и Steam
+
+- Pin a VPN server for each application and check its public IP against the expected address. Connections stop when the pinned server is unavailable / Для приложения можно закрепить VPN-сервер и сверить его внешний IP с ожидаемым. При недоступности закреплённого сервера соединения приостанавливаются.
+- Compare direct and VPN routes for the Steam Store and save the selected route for the current network / Проверка Steam сравнивает доступ к магазину напрямую и через VPN. Выбранный маршрут можно сохранить для текущей сети.
+- The connection log shows the route and rule. The VPN connection and server checks share one core download / Журнал соединений показывает маршрут и правило. Подключение VPN и проверка серверов используют одну загрузку ядра.
+- Rebind older Wi-Fi profiles to the current network to distinguish different networks with the same name / Старые профили Wi-Fi потребуется заново привязать к текущей сети, чтобы различать сети с одинаковым названием.
+
 ### 4.1.1 — Connection repair / Исправление соединения
 
 - Unified connection repair with verification, cancellation and rollback / Единое исправление соединения с повторной проверкой, отменой и откатом.

@@ -33,7 +33,8 @@ namespace ZapretLauncher
             }
             data["files"] = files;
             Directory.CreateDirectory(Path.GetDirectoryName(path));
-            Util.WriteAtomicText(path, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(data));
+            string json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(data);
+            Util.WritePrivateText(path, json);
         }
 
         // Тихая автокопия — не чаще раза в 10 минут
@@ -42,7 +43,17 @@ namespace ZapretLauncher
         {
             if ((DateTime.Now - lastAuto).TotalMinutes < 10 || !File.Exists(Paths.Config)) return;
             lastAuto = DateTime.Now;
-            try { Save(AutoFile); } catch { }
+            try
+            {
+                string directory = Path.GetDirectoryName(AutoFile);
+                if (Directory.Exists(directory) && (File.GetAttributes(directory) & FileAttributes.ReparsePoint) == 0)
+                    foreach (string file in Directory.EnumerateFiles(directory, "before-rollback-*.zlbackup"))
+                        if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0 &&
+                            InstallDirectorySecurity.OthersCanRead(File.GetAccessControl(file)))
+                            Util.WritePrivateText(file, File.ReadAllText(file, Encoding.UTF8));
+                Save(AutoFile);
+            }
+            catch (Exception e) { Log.Write("Резервная копия: " + e.Message); }
         }
 
         // Дата создания копии или null, если файл не похож на копию лаунчера
@@ -80,7 +91,7 @@ namespace ZapretLauncher
             }
             Dictionary<string, object> files = d.ContainsKey("files") ? d["files"] as Dictionary<string, object> : null;
             var values = new Dictionary<string, string>();
-            if (files != null && Directory.Exists(Paths.Zapret))
+            if (files != null)
                 foreach (KeyValuePair<string, object> kv in files)
                 {
                     // только известные файлы — никаких путей из самого файла копии
@@ -97,7 +108,7 @@ namespace ZapretLauncher
                     Util.WriteAtomicText(entry.Key, entry.Value);
                     applied.Add(entry.Key);
                 }
-                if (config.Length > 0) Util.WriteAtomicText(Paths.Config, config);
+                if (config.Length > 0) Util.WritePrivateText(Paths.Config, config);
             }
             catch (Exception error)
             {

@@ -32,8 +32,8 @@ namespace ZapretLauncher
             ? "TgWsProxy_windows_arm64.exe" : "TgWsProxy_windows.exe";
         public static readonly string TgExe = Path.Combine(TgDir, TgAsset);
         public static readonly string Hosts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
-        public static readonly string DesktopShortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Zapret Launcher.lnk");
-        public static readonly string StartMenuShortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Zapret Launcher.lnk");
+        public static readonly string DesktopShortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Consts.Shortcut);
+        public static readonly string StartMenuShortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Consts.Shortcut);
 
         public static string InZapret(string relative) { return Path.Combine(Zapret, relative); }
     }
@@ -44,13 +44,19 @@ namespace ZapretLauncher
         public const string ZapretRepo = "Flowseal/zapret-discord-youtube";
         public const string TgRepo = "Flowseal/tg-ws-proxy";
         public const string LauncherRepo = "Pont1fe/zapret-launcher";
+#if TEST_BUILD
+        public const string TaskName = "ZapretLauncherTest";
+        public const string Shortcut = "Zapret Launcher Test.lnk";
+#else
         public const string TaskName = "ZapretLauncher";
-        public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ZapretLauncher";
+        public const string Shortcut = "Zapret Launcher.lnk";
+#endif
+        public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + TaskName;
         public const string IpsetPlaceholder = "203.0.113.113/32";
         public const string IpsetUrl = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt";
         public const string HostsUrl = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/hosts";
-        public const string HostsBegin = "# BEGIN ZapretLauncher Telegram";
-        public const string HostsEnd = "# END ZapretLauncher Telegram";
+        public const string HostsBegin = "# BEGIN " + TaskName + " Telegram";
+        public const string HostsEnd = "# END " + TaskName + " Telegram";
         public static readonly string[] TgDomains = { "telegram.org", "t.me", "telegram.me", "telegram.dog", "telegram.space", "telesco.pe", "tg.dev", "cdn-telegram.org" };
         public static readonly string[] TgHostsDefault = new[] {
             "my.telegram.org", "desktop.telegram.org", "macos.telegram.org", "oauth.telegram.org", "oauth.tg.dev",
@@ -106,6 +112,7 @@ namespace ZapretLauncher
         public string VpnSubscription { get; set; }      // адрес подписки, если серверы добавлены из неё
         public string VpnMode { get; set; }              // split — только выбранное, all — весь трафик
         public List<string> VpnDomains { get; set; }     // сайты через VPN (режим split)
+        public List<VpnAppProfile> VpnAppProfiles { get; set; }
         public List<string> VpnApps { get; set; }        // программы через VPN (режим split), например Spotify.exe
         public string VpnSubInfo { get; set; }          // заголовок subscription-userinfo: трафик и срок подписки
         public string VpnSubUpdated { get; set; }       // когда подписка обновлялась (yyyy-MM-dd HH:mm)
@@ -147,6 +154,7 @@ namespace ZapretLauncher
             VpnServers = new List<VpnServer>(); VpnDomains = new List<string>(); VpnApps = new List<string>(); VpnMode = "split"; VpnSubscription = "";
             VpnSubscriptions = new List<VpnSubscription>();
             VpnProtectedApps = new List<string>();
+            VpnAppProfiles = new List<VpnAppProfile>();
         }
 
         public static Config Load()
@@ -166,7 +174,7 @@ namespace ZapretLauncher
             // файл есть, но не читается (обрезан, пустой): откладываем его и ведём себя как новая установка — лаунчер предложит автокопию
             if (exists && c == null)
             {
-                try { File.Copy(Paths.Config, Paths.Config + ".broken", true); } catch { }
+                try { Util.WritePrivateText(Paths.Config + ".broken", raw ?? File.ReadAllText(Paths.Config, Encoding.UTF8)); } catch { }
                 Log.Write("launcher.json повреждён — сохранён как launcher.json.broken");
                 raw = null;
                 Broken = true;
@@ -187,6 +195,7 @@ namespace ZapretLauncher
             if (c.VpnServers == null) c.VpnServers = new List<VpnServer>();
             if (c.VpnDomains == null) c.VpnDomains = new List<string>();
             if (c.VpnApps == null) c.VpnApps = new List<string>();
+            if (c.VpnAppProfiles == null) c.VpnAppProfiles = new List<VpnAppProfile>();
             if (c.VpnProtectedApps == null || (raw != null && !raw.Contains("\"VpnProtectedApps\"")))
                 c.VpnProtectedApps = c.VpnKillSwitch ? VpnFirewall.AppScope(c.VpnApps).Take(VpnFirewall.MaxApps).ToList() : new List<string>();
             if (c.VpnMode != "all" && c.VpnMode != "ru") c.VpnMode = "split";
@@ -216,7 +225,7 @@ namespace ZapretLauncher
             // через временный файл: сбой питания посреди записи не оставит обрезанный launcher.json (в нём ключи VPN)
             try
             {
-                Util.WriteAtomicText(Paths.Config, new JavaScriptSerializer().Serialize(this));
+                Util.WritePrivateText(Paths.Config, new JavaScriptSerializer().Serialize(this));
             }
             catch (Exception e) { Log.Write("Не удалось сохранить launcher.json: " + e.Message); throw; }
         }
@@ -322,6 +331,12 @@ namespace ZapretLauncher
 
     static class Util
     {
+        internal static bool ProcessAt(Process process, string path)
+        {
+            try { return string.Equals(process.MainModule.FileName, path, StringComparison.OrdinalIgnoreCase); }
+            catch (InvalidOperationException) { return false; }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+        }
         public static readonly HttpClient Http = CreateHttp();
 
         static HttpClient CreateHttp()
@@ -449,14 +464,32 @@ namespace ZapretLauncher
             throw new Exception("В релизе " + repo + " " + tag + " нет нужного файла");
         }
 
-        public static void WriteAtomicText(string path, string text)
+        public static void WriteAtomicText(string path, string text) { WriteText(path, text, false); }
+
+        public static void WritePrivateText(string path, string text) { WriteText(path, text, true); }
+
+        static void WriteText(string path, string text, bool secret)
         {
-            string tmp = path + ".tmp";
+            string tmp = secret ? path + ".tmp-" + Guid.NewGuid().ToString("N") : path + ".tmp";
             try
             {
                 byte[] data = new UTF8Encoding(false).GetBytes(text);
-                using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write)) { fs.Write(data, 0, data.Length); fs.Flush(true); }
-                if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
+                System.Security.AccessControl.FileSecurity acl = null;
+                if (secret)
+                {
+                    acl = new System.Security.AccessControl.FileSecurity();
+                    InstallDirectorySecurity.SetPrivateRules(acl, System.Security.AccessControl.InheritanceFlags.None);
+                }
+                using (FileStream fs = secret
+                    ? new FileStream(tmp, FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, acl)
+                    : new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                {
+                    fs.Write(data, 0, data.Length);
+                    fs.Flush(true);
+                }
+                if (secret) InstallDirectorySecurity.PublishPrivateFile(tmp, path);
+                else if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
             }
             finally { if (File.Exists(tmp)) File.Delete(tmp); }
         }

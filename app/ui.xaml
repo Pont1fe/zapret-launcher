@@ -579,6 +579,15 @@
 
           <!-- Вкладка «Соединения» -->
           <StackPanel x:Name="VpnPaneConn" Margin="0,14,0,0" Visibility="Collapsed">
+            <WrapPanel Margin="0,0,0,7">
+              <Button x:Name="BtnVpnTrialApp" Content="Проверить .exe через VPN" Style="{DynamicResource GhostButton}" Margin="0,0,8,4" IsEnabled="False"/>
+              <Button x:Name="BtnVpnTrialSave" Content="Сохранить маршрут" Style="{DynamicResource GhostButton}" Margin="0,0,8,4" Visibility="Collapsed"/>
+              <Button x:Name="BtnVpnTrialStop" Content="Завершить проверку" Style="{DynamicResource GhostButton}" Margin="0,0,8,4" Visibility="Collapsed"/>
+              <Button x:Name="BtnSteamRoutes" Content="Сравнить маршруты Steam" Style="{DynamicResource GhostButton}" Margin="0,0,8,4"/>
+              <Button x:Name="BtnVpnAppProfiles" Content="Профили приложений" Style="{DynamicResource GhostButton}" Margin="0,0,8,4"/>
+              <Button x:Name="BtnVpnFailures" Content="Недавние ошибки" Style="{DynamicResource GhostButton}" Margin="0,0,0,4"/>
+            </WrapPanel>
+            <TextBlock x:Name="VpnTrialInfo" Style="{DynamicResource RowSub}" TextWrapping="Wrap" Margin="2,0,0,8"/>
             <TextBlock x:Name="VpnConnInfo" Text="Какие сайты и программы сейчас идут через VPN, а какие напрямую. Видно, пока VPN подключён" Style="{DynamicResource RowSub}" Margin="2,0,0,10"/>
             <StackPanel x:Name="VpnConnList"/>
           </StackPanel>

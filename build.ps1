@@ -1,10 +1,12 @@
 ﻿# Сборка: dist\ZapretLauncher.exe и dist\ZapretLauncherSetup.exe встроенным в Windows компилятором C# (.NET Framework 4.8)
 # -InstallerOnly — пересобрать только установщик вокруг уже готового dist\ZapretLauncher.exe (после подписи лаунчера в релизе)
-param([switch]$InstallerOnly)
+param([switch]$InstallerOnly, [switch]$TestBuild)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $root = $PSScriptRoot
-$dist = Join-Path $root 'dist'
+$dist = Join-Path $root $(if ($TestBuild) { 'dist\4.1.2-test' } else { 'dist' })
+$testDefine = @()
+if ($TestBuild) { $testDefine = @('/define:TEST_BUILD') }
 $obj = Join-Path $root 'obj'
 New-Item -ItemType Directory -Force $dist, $obj | Out-Null
 $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
@@ -85,7 +87,7 @@ if (-not (Test-Path $zxingDll)) {
 
 # Помощник для меню в панели задач (без прав администратора) — встраивается в лаунчер, тот кладёт его рядом с собой
 $helperExe = Join-Path $obj 'ZapretLauncherCmd.exe'
-Invoke-Csc @("/out:$helperExe", "/win32icon:$ico", "/win32manifest:$(Join-Path $root 'helper\app.manifest')", (Join-Path $root 'helper\Cmd.cs'))
+Invoke-Csc @("/out:$helperExe", "/win32icon:$ico", "/win32manifest:$(Join-Path $root 'helper\app.manifest')", (Join-Path $root 'helper\Cmd.cs')) + $testDefine
 
 # Лаунчер
 # флаги стран для списка серверов VPN (flagcdn.com, изображения флагов — общественное достояние)
@@ -99,19 +101,20 @@ Invoke-Csc (@(
     '/r:System.Web.Extensions.dll', '/r:Microsoft.CSharp.dll', '/r:System.Core.dll',
     "/resource:$(Join-Path $app 'ui.xaml'),ui.xaml", "/resource:$(Join-Path $app 'styles.xaml'),styles.xaml", "/resource:$(Join-Path $app 'flyout.xaml'),flyout.xaml",
     (Join-Path $app '*.cs')
-) + $flagArgs)
+) + $flagArgs + $testDefine)
 }
 elseif (-not (Test-Path $launcherExe)) { throw "Нет $launcherExe — сначала соберите лаунчер" }
 
 # Установщик (внутри — только что собранный лаунчер) получает ту же версию
-$version = [regex]::Match((Get-Content (Join-Path $app 'App.cs') -Raw), 'Value = "([^"]+)"').Groups[1].Value
+$version = [Reflection.AssemblyName]::GetAssemblyName($launcherExe).Version.ToString(3)
 $setupVersion = Join-Path $obj 'SetupVersion.cs'
 [IO.File]::WriteAllText($setupVersion, "[assembly: System.Reflection.AssemblyVersion(`"$version.0`")]`n[assembly: System.Reflection.AssemblyFileVersion(`"$version.0`")]`n")
 $inst = Join-Path $root 'installer'
-Invoke-Csc @(
-    "/out:$(Join-Path $dist 'ZapretLauncherSetup.exe')", "/win32icon:$ico", "/win32manifest:$(Join-Path $inst 'app.manifest')",
+$setupName = if ($TestBuild) { "ZapretLauncherSetup-$version-test.exe" } else { "ZapretLauncherSetup.exe" }
+Invoke-Csc (@(
+    "/out:$(Join-Path $dist $setupName)", "/win32icon:$ico", "/win32manifest:$(Join-Path $inst 'app.manifest')",
     '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Management.dll', '/r:Microsoft.CSharp.dll', '/r:System.Core.dll',
     "/resource:$launcherExe,ZapretLauncher.exe",
     (Join-Path $inst 'Setup.cs'), (Join-Path $app 'InstallDirectorySecurity.cs'), $setupVersion
-)
+) + $testDefine)
 Get-ChildItem $dist -Filter *.exe | Select-Object Name, Length, @{ n = 'Version'; e = { $_.VersionInfo.FileVersion } }

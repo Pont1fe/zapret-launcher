@@ -1,4 +1,4 @@
-// Persistent WFP policy. It belongs to Windows, not to the lifetime of sing-box or the launcher.
+﻿// Persistent WFP policy. It belongs to Windows, not to the lifetime of sing-box or the launcher.
 // API/identifiers: Microsoft WinSDK fwpmu.h and FWPM_FILTER0 on learn.microsoft.com.
 using System;
 using System.Collections.Generic;
@@ -12,16 +12,42 @@ namespace ZapretLauncher
 {
     static class VpnFirewall
     {
-        static readonly Guid SubLayer = new Guid("cb2a008d-6b8f-4ed0-a227-10a1a7114801");
+#if TEST_BUILD
+        const string PolicyId = "cc2a008d";
+#else
+        const string PolicyId = "cb2a008d";
+#endif
+        static readonly Guid SubLayer = new Guid(PolicyId + "-6b8f-4ed0-a227-10a1a7114801");
         static readonly Guid[] Layers = { new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82"), new Guid("4a72393b-319f-44bc-84c3-ba54dcb3b6b4") };
         static readonly Guid AppId = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
         static readonly Guid LocalInterface = new Guid("4cd62a49-59c3-4969-b7f3-bda5d32890a4");
         const uint NotFound = 0x80320003, AlreadyExists = 0x80320009;
         static readonly object PolicyLock = new object();
-        static string applied;
+        sealed class AppliedPolicy
+        {
+            public readonly string Signature;
+            public readonly string[] Apps;
+            public readonly ulong Tunnel;
+
+            public AppliedPolicy(string signature, string[] apps, ulong tunnel)
+            {
+                Signature = signature;
+                Apps = apps;
+                Tunnel = tunnel;
+            }
+        }
+
+        static volatile AppliedPolicy applied;
         internal const int MaxApps = 31;
         const int FilterSlots = 4 * MaxApps; // Two address families, up to two filters per app.
-        public static bool Enabled { get { return applied != null && applied.StartsWith("True:", StringComparison.Ordinal); } }
+        public static bool Enabled { get { var policy = applied; return policy != null && policy.Apps.Length > 0; } }
+        internal static bool AllowsTunnel { get { var policy = applied; return policy != null && policy.Tunnel != 0; } }
+
+        internal static bool CoversApps(string[] paths)
+        {
+            var policy = applied;
+            return policy != null && paths.Length > 0 && paths.All(path => policy.Apps.Contains(path, StringComparer.OrdinalIgnoreCase));
+        }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct Display { [MarshalAs(UnmanagedType.LPWStr)] public string name, description; }
@@ -66,7 +92,7 @@ namespace ZapretLauncher
         [DllImport("iphlpapi.dll")] static extern uint ConvertInterfaceIndexToLuid(uint index, out ulong luid);
 
         static void Check(uint code) { if (code != 0) throw new Win32Exception(unchecked((int)code), "Windows VPN firewall: 0x" + code.ToString("X8")); }
-        static Guid Key(int index) { return new Guid("cb2a008d-6b8f-4ed0-a228-" + index.ToString("x12")); }
+        static Guid Key(int index) { return new Guid(PolicyId + "-6b8f-4ed0-a228-" + index.ToString("x12")); }
         static Value Number(uint type, uint value) { return new Value { type = type, data = new Data { number = value } }; }
 
 
@@ -100,7 +126,7 @@ namespace ZapretLauncher
             if (enabled && (scope == null || scope.Length == 0 || scope.Length > MaxApps || scope.Any(path => !Routes.IsAppPath(path))))
                 throw new ArgumentException("Защите нужны полные пути к 1–31 программе (.exe).", "scope");
             string signature = enabled ? "True:" + tunnel + ":" + string.Join("|", scope) : "False";
-            if (signature == applied) return;
+            if (tunnel == 0 && applied != null && signature == applied.Signature) return;
             IntPtr engine;
             Check(FwpmEngineOpen0(null, 10, IntPtr.Zero, IntPtr.Zero, out engine));
             try
@@ -122,7 +148,7 @@ namespace ZapretLauncher
                     }
                     else { Guid key = SubLayer; uint rc = FwpmSubLayerDeleteByKey0(engine, ref key); if (rc != 0x80320007) Check(rc); }
                     Check(FwpmTransactionCommit0(engine));
-                    applied = signature;
+                    applied = new AppliedPolicy(signature, enabled ? (string[])scope.Clone() : new string[0], enabled ? tunnel : 0);
                 }
                 catch { FwpmTransactionAbort0(engine); throw; }
             }
@@ -158,7 +184,8 @@ namespace ZapretLauncher
             try
             {
                 for (int i = 0; i < conditions.Length; i++) Marshal.StructureToPtr(conditions[i], IntPtr.Add(memory, i * size), false);
-                Filter filter = new Filter { key = Key(index++), display = new Display { name = "Zapret Launcher VPN protection" }, flags = 1,
+                // Only blocks survive a reboot or a BFE restart. A new tunnel must earn its own permit.
+                Filter filter = new Filter { key = Key(index++), display = new Display { name = "Zapret Launcher VPN protection" }, flags = permit ? 0u : 1u,
                     layer = layer, subLayer = SubLayer, weight = Number(1, priority), count = (uint)conditions.Length, conditions = memory,
                     action = new ActionType { type = permit ? 0x1002u : 0x1001u } };
                 ulong id;

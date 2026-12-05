@@ -20,10 +20,10 @@ namespace ZapretLauncher
         public const string Repo = "amnezia-vpn/amneziawg-windows-client";
         public const string Scheme = "amneziawg://";   // файл настроек хранится как ключ: amneziawg://<base64url текста>#имя
         public static readonly string Dir = Path.Combine(Vpn.Dir, "awg");
-        public static readonly string Exe = Path.Combine(Dir, "amneziawg.exe");
-        static readonly string VersionFile = Path.Combine(Dir, "version.txt");
+        static readonly VpnCoreSlot Core = new VpnCoreSlot(Path.Combine(Dir, "amneziawg.exe"), Path.Combine(Dir, "version.txt"));
+        public static string Exe { get { return Core.Exe; } }
 
-        public static string Version { get { return File.Exists(VersionFile) && File.Exists(Exe) ? File.ReadAllText(VersionFile).Trim() : null; } }
+        public static string Version { get { return Core.Version; } }
 
         public static bool IsAwg(string link) { return link != null && link.StartsWith(Scheme, StringComparison.OrdinalIgnoreCase); }
 
@@ -94,7 +94,7 @@ namespace ZapretLauncher
 
         // MSI скачивается с проверкой SHA-256 и распаковывается без установки: msiexec /a только копирует файлы пакета
         // (amneziawg.exe, awg.exe, wintun.dll) и ничего не регистрирует в системе
-        public static async Task Install(Release release)
+        public static async Task Install(Release release, Func<Task> stop = null, Func<Task> start = null)
         {
             Log.Write("Скачиваю ядро AmneziaWG " + release.Version + "...");
             string tmp = Path.Combine(Paths.Root, "awg-download");
@@ -105,11 +105,10 @@ namespace ZapretLauncher
             string extracted = Path.Combine(tmp, "x");
             int code = (await RunAsync("msiexec.exe", "/a \"" + msi + "\" /qn TARGETDIR=\"" + extracted + "\"", 120000)).Item1;
             string exe = Directory.Exists(extracted) ? Directory.GetFiles(extracted, "amneziawg.exe", SearchOption.AllDirectories).FirstOrDefault() : null;
-            if (exe == null) throw new Exception("Не удалось распаковать AmneziaWG (msiexec: код " + code + ")");
+            if ((code != 0 && code != 3010) || exe == null) throw new Exception("Не удалось распаковать AmneziaWG (msiexec: код " + code + ")");
+            InstallDirectorySecurity.CreatePrivateDirectory(Vpn.Dir);
             Directory.CreateDirectory(Dir);
-            foreach (string file in Directory.GetFiles(Path.GetDirectoryName(exe)))
-                File.Copy(file, Path.Combine(Dir, Path.GetFileName(file)), true);
-            File.WriteAllText(VersionFile, release.Version);
+            await Core.Publish(Path.GetDirectoryName(exe), release.Version, stop, start);
             try { Directory.Delete(tmp, true); } catch { }
             Log.Write("Установлено ядро AmneziaWG " + release.Version);
         }
@@ -118,7 +117,11 @@ namespace ZapretLauncher
         // Два вида туннеля. «Весь трафик»: туннель ZapretVPN сам забирает весь интернет (свои маршруты, как в приложении Amnezia).
         // «Только выбранное» и «Россия напрямую»: туннель ZapretAWG без маршрутов (Table = off) — выход для sing-box,
         // который остаётся главным и решает, что пустить через VPN, а что напрямую
+#if TEST_BUILD
+        public const string ChainTunnel = "ZapretAWG-Test";
+#else
         public const string ChainTunnel = "ZapretAWG";
+#endif
         static readonly string[] Tunnels = { Vpn.InterfaceName, ChainTunnel };
 
         static string ConfFile(string tunnel) { return Path.Combine(Dir, tunnel + ".conf"); }   // имя файла — это имя туннеля и адаптера
@@ -199,7 +202,7 @@ namespace ZapretLauncher
             await Stop();
             string tunnel = chain ? ChainTunnel : Vpn.InterfaceName;
             string file = ConfFile(tunnel);
-            File.WriteAllText(file, (chain ? ChainConf(conf) : conf).Replace("\n", "\r\n"), new UTF8Encoding(false));
+            Util.WritePrivateText(file, (chain ? ChainConf(conf) : conf).Replace("\n", "\r\n"));
             Tuple<int, string> install = await RunAsync(Exe, "/installtunnelservice \"" + file + "\"", 30000);
             if (install.Item1 != 0) { await Stop(); throw new Exception("AmneziaWG не запустил туннель: " + Short(install.Item2, "код " + install.Item1)); }
             // служба ставится с автозапуском — после перезагрузки VPN поднимался бы сам, без лаунчера. Включать его — дело лаунчера
@@ -320,7 +323,7 @@ namespace ZapretLauncher
             if (host == null) return new string[0];
             System.Net.IPAddress ip;
             if (System.Net.IPAddress.TryParse(host, out ip)) return new[] { ip.ToString() };
-            try { return System.Net.Dns.GetHostAddresses(host).Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Select(a => a.ToString()).ToArray(); }
+            try { return System.Net.Dns.GetHostAddresses(host).Select(a => a.ToString()).Distinct().ToArray(); }
             catch { return new string[0]; }
         }
 

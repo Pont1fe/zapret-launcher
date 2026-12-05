@@ -144,8 +144,11 @@ namespace ZapretLauncher
         async Task CheckNetworkAndApply()
         {
             string before = currentNet == null ? null : currentNet.Id;
+            var previousProfiles = cfg.VpnOn ? ActiveAppProfiles() : null;
             await CheckNetwork();
             string after = currentNet == null ? null : currentNet.Id;
+            if (after != before && cfg.VpnOn && previousProfiles != null && !previousProfiles.SequenceEqual(ActiveAppProfiles()))
+                await ApplyVpnChanges(false);
             if (after == null || after == before || before == null) return;
 
             NetProfile p;
@@ -195,6 +198,23 @@ namespace ZapretLauncher
                 sub.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
                 info.Children.Add(sub);
                 row.Children.Add(info);
+                if (currentNet != null && kv.Key == currentNet.LegacyId)
+                {
+                    Button bind = new Button { Content = T("Привязать к текущей сети"), HorizontalAlignment = HorizontalAlignment.Left };
+                    bind.SetResourceReference(FrameworkElement.StyleProperty, "GhostButton");
+                    bind.Click += async delegate
+                    {
+                        if (currentNet == null || kv.Key != currentNet.LegacyId) return;
+                        if (Ask("Привязать сохранённую стратегию к этой сети Wi-Fi?", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+                        cfg.NetworkProfiles[currentNet.Id] = kv.Value;
+                        cfg.NetworkProfiles.Remove(kv.Key);
+                        cfg.Save();
+                        UpdateNetUi();
+                        if (cfg.NetworkProfilesEnabled && File.Exists(Paths.InZapret(kv.Value.Strategy)))
+                            await SelectStrategy(kv.Value.Strategy);
+                    };
+                    info.Children.Add(bind);
+                }
                 Button del = new Button { Content = "\uE711", Tag = kv.Key, Width = 28, Height = 28, FontSize = 11, ToolTip = T("Забыть сеть") };
                 del.SetResourceReference(FrameworkElement.StyleProperty, "IconButton");
                 del.Click += delegate
@@ -215,7 +235,7 @@ namespace ZapretLauncher
         void UpdateNetStatus()
         {
             string id = currentNet == null ? "" : currentNet.Id;
-            Text("NetIcon").Text = pausedByVpn ? "\uE705" : id.StartsWith("wifi:") ? "\uE701" : "\uE839";
+            Text("NetIcon").Text = pausedByVpn ? "\uE705" : id.StartsWith("wifi2:", StringComparison.Ordinal) ? "\uE701" : "\uE839";
             Text("NetStatus").Text = pausedByVpn ? "VPN · " + (vpnName ?? "VPN") : currentNet == null ? T("сеть не определена") : T(currentNet.Name);
         }
 

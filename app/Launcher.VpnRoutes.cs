@@ -31,14 +31,14 @@ namespace ZapretLauncher
             if (await AddVpnListItems(E<TextBox>("VpnListInput").Text)) E<TextBox>("VpnListInput").Text = "";
         }
 
-        string[] PickProtectionFiles()
+        string[] PickProtectionFiles(bool multiple = true)
         {
             var dialog = new OpenFileDialog
             {
                 Title = T("Выбрать программу (.exe)…"),
                 Filter = T("Программы Windows") + " (*.exe)|*.exe",
                 CheckFileExists = true,
-                Multiselect = true
+                Multiselect = multiple
             };
             return dialog.ShowDialog(window) == true ? dialog.FileNames : new string[0];
         }
@@ -87,7 +87,14 @@ namespace ZapretLauncher
         async Task SetProtectedApps(List<string> next)
         {
             if (busy || quitting) return;
-            if (next.Count > VpnFirewall.MaxApps)
+            if (cfg.VpnAppProfiles.Any(profile => profile != null && profile.Server == VpnAppProfile.Direct &&
+                next.Contains(profile.App, StringComparer.OrdinalIgnoreCase)))
+            {
+                Ask("Сначала уберите прямой маршрут для программы из профилей приложений.");
+                return;
+            }
+            if (next.Count > VpnFirewall.MaxApps ||
+                VpnFirewall.AppScope(next.Concat(PinnedVpnPaths(cfg.VpnAppProfiles))).Length > VpnFirewall.MaxApps)
             {
                 Text("VpnProtectHint").Text = T("Можно выбрать до 31 программы.");
                 return;
@@ -117,8 +124,86 @@ namespace ZapretLauncher
                 : "При обрыве остановится трафик выбранных программ.";
             Text("VpnKillScope").Text = T(scope);
             FillPresets(E<StackPanel>("VpnProtectPresets"), cfg.VpnProtectedApps, ToggleProtectionPreset);
-            FillItemList(E<StackPanel>("VpnProtectedApps"), cfg.VpnProtectedApps, "", false,
-                path => SetProtectedApps(cfg.VpnProtectedApps.Where(app => app != path).ToList()), null);
+            var list = E<StackPanel>("VpnProtectedApps");
+            list.Children.Clear();
+            protectedAppStatuses.Clear();
+            foreach (string path in cfg.VpnProtectedApps.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(path)) continue;
+                var row = new DockPanel { Margin = new Thickness(0, 4, 0, 4) };
+                string name = path.Split('\\', '/').Last();
+                var delete = new Button { Content = T("Удалить"), Margin = new Thickness(6, 0, 0, 0) };
+                delete.SetResourceReference(FrameworkElement.StyleProperty, "GhostButton");
+                DockPanel.SetDock(delete, Dock.Right);
+                delete.Click += async delegate { await SetProtectedApps(cfg.VpnProtectedApps.Where(app => app != path).ToList()); };
+                row.Children.Add(delete);
+                var replace = new Button { Content = T("Выбрать новый .exe"), Margin = new Thickness(8, 0, 0, 0) };
+                replace.SetResourceReference(FrameworkElement.StyleProperty, "GhostButton");
+                DockPanel.SetDock(replace, Dock.Right);
+                replace.Click += async delegate { await ReplaceProtectedApp(path); };
+                row.Children.Add(replace);
+                var labels = new StackPanel { ToolTip = path };
+                labels.Children.Add(new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis });
+                var state = new TextBlock { FontSize = 11, TextWrapping = TextWrapping.Wrap };
+                state.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+                labels.Children.Add(state);
+                row.Children.Add(labels);
+                list.Children.Add(row);
+                protectedAppStatuses[path] = state;
+            }
+            RefreshProtectedAppStatuses(true);
+        }
+
+        readonly Dictionary<string, TextBlock> protectedAppStatuses =
+            new Dictionary<string, TextBlock>(StringComparer.OrdinalIgnoreCase);
+        DateTime nextProtectionStatus;
+
+        static string[] RunningProtectionAlternatives(string path)
+        {
+            if (!Routes.IsAppPath(path)) return new string[0];
+            var paths = new List<string>();
+            foreach (Process process in Process.GetProcessesByName(System.IO.Path.GetFileNameWithoutExtension(path)))
+            {
+                using (process)
+                    try
+                    {
+                        string actual = process.MainModule.FileName;
+                        if (!actual.Equals(path, StringComparison.OrdinalIgnoreCase)) paths.Add(actual);
+                    }
+                    catch (System.ComponentModel.Win32Exception) { }
+                    catch (InvalidOperationException) { }
+            }
+            return VpnFirewall.AppScope(paths);
+        }
+
+        void RefreshProtectedAppStatuses(bool force = false)
+        {
+            if (!force && DateTime.UtcNow < nextProtectionStatus) return;
+            nextProtectionStatus = DateTime.UtcNow.AddSeconds(5);
+            foreach (var entry in protectedAppStatuses)
+            {
+                string path = entry.Key;
+                string state = !cfg.VpnKillSwitch ? "Защита выключена" :
+                    RunningProtectionAlternatives(path).Any(actual => !VpnFirewall.CoversApps(new[] { actual })) ? "Обнаружен другой путь к программе" :
+                    !File.Exists(path) ? "Файл перемещён или отсутствует" :
+                    !VpnFirewall.CoversApps(new[] { path }) ? "Защита не применена" :
+                    VpnProtectionBlocking ? "Трафик приостановлен" : "Защищена";
+                entry.Value.Text = T(state);
+            }
+        }
+
+        async Task ReplaceProtectedApp(string previous)
+        {
+            if (busy || quitting) return;
+            string[] alternatives = RunningProtectionAlternatives(previous);
+            string selected = alternatives.Length == 1 && Ask(T("Использовать путь работающей программы?") + "\n\n" + alternatives[0],
+                MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes
+                ? alternatives[0] : PickProtectionFiles(false).FirstOrDefault();
+            if (selected == null || !File.Exists(selected)) return;
+            var next = cfg.VpnProtectedApps.Where(path => !string.Equals(path, previous, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (!Routes.IsAppPath(Routes.NormalizeAppRoute(selected))) return;
+            Routes.AddAppPaths(next, new[] { selected });
+            await SetProtectedApps(next);
         }
 
         async Task<bool> AddVpnListItems(string raw)
@@ -216,9 +301,11 @@ namespace ZapretLauncher
         {
             StackPanel list = E<StackPanel>("VpnConnList");
             if (!vpnConnShown) { list.Children.Clear(); return; }
+            RefreshVpnTrial();
             if (!vpnRunning)
             {
                 list.Children.Clear();
+                Text("VpnConnInfo").Text = "";
                 TextBlock off = new TextBlock { Text = T("VPN выключен — соединений нет"), FontSize = 12, Margin = new Thickness(2, 0, 0, 6) };
                 off.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
                 list.Children.Add(off);
@@ -234,7 +321,7 @@ namespace ZapretLauncher
                 return;
             }
             List<Vpn.Connection> conns = await Vpn.Connections();
-            RenderConnections(conns);
+            if (vpnConnShown && vpnRunning) RenderConnections(conns);
         }
 
         // Журнал по программам: значок, название, сколько соединений и трафика, под ней — её сайты (сначала свежие)
@@ -242,15 +329,22 @@ namespace ZapretLauncher
         {
             StackPanel list = E<StackPanel>("VpnConnList");
             list.Children.Clear();
-            Text("VpnConnInfo").Text = T("Сейчас соединений") + ": " + conns.Count + " · " + T("через VPN") + ": " + conns.Count(c => c.ViaVpn) + " · " + T("напрямую") + ": " + conns.Count(c => !c.ViaVpn);
+            if (conns == null)
+            {
+                Text("VpnConnInfo").Text = T("Журнал соединений временно недоступен.");
+                return;
+            }
+            Text("VpnConnInfo").Text = T("Сейчас соединений") + ": " + conns.Count + " · " +
+                string.Join(" · ", new[] { "proxy", "direct", "unknown" }.Select(route =>
+                    ConnectionRouteLabel(route) + ": " + conns.Count(c => c.Route == route)));
             var byApp = conns.Where(c => !string.IsNullOrEmpty(c.Host))
-                .GroupBy(c => (c.Process ?? "").ToLowerInvariant())
+                .GroupBy(c => string.IsNullOrEmpty(c.ProcessPath) ? c.Process ?? "" : c.ProcessPath, StringComparer.OrdinalIgnoreCase)
                 .Select(g => new
                 {
                     Name = g.Select(c => c.Process).FirstOrDefault(p => !string.IsNullOrEmpty(p)) ?? "",
                     Path = g.Select(c => c.ProcessPath).FirstOrDefault(p => !string.IsNullOrEmpty(p)),
-                    Bytes = g.Sum(c => c.Bytes), Vpn = g.Count(c => c.ViaVpn), Count = g.Count(),
-                    Sites = g.GroupBy(c => c.Host).Select(s => new { Host = s.Key, ViaVpn = s.Any(c => c.ViaVpn), Bytes = s.Sum(c => c.Bytes), Start = s.Max(c => c.Start), Count = s.Count() })
+                    Bytes = g.Sum(c => c.Bytes), Route = GroupConnectionRoute(g), Count = g.Count(),
+                    Sites = g.GroupBy(c => c.Host).Select(s => new { Host = s.Key, Route = GroupConnectionRoute(s), Connections = s.ToArray(), Bytes = s.Sum(c => c.Bytes), Start = s.Max(c => c.Start), Count = s.Count() })
                              .OrderByDescending(s => s.Start).ToList(),
                 })
                 .OrderByDescending(a => a.Bytes).Take(15).ToList();
@@ -265,13 +359,13 @@ namespace ZapretLauncher
                 StackPanel title = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
                 title.Children.Add(new TextBlock { Text = AppTitle(a.Name, a.Path), FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
                 TextBlock sub = new TextBlock { FontSize = 11, Margin = new Thickness(0, 1, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis,
-                                                Text = T("соединений") + ": " + a.Count + (a.Vpn == a.Count ? " · " + T("все через VPN") : a.Vpn > 0 ? " · " + T("через VPN") + ": " + a.Vpn : " · " + T("напрямую")) };
+                                                Text = T("соединений") + ": " + a.Count + " · " + ConnectionRouteLabel(a.Route) };
                 sub.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
                 title.Children.Add(sub);
                 Grid.SetColumn(title, 1);
                 head.Children.Add(title);
                 TextBlock total = new TextBlock { Text = Formats.Bytes(a.Bytes), FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
-                total.SetResourceReference(TextBlock.ForegroundProperty, a.Vpn > 0 ? "AccentHover" : "TextSub");
+                total.SetResourceReference(TextBlock.ForegroundProperty, a.Route == "proxy" ? "AccentHover" : "TextSub");
                 Grid.SetColumn(total, 2);
                 head.Children.Add(total);
                 body.Children.Add(head);
@@ -284,13 +378,23 @@ namespace ZapretLauncher
                     row.ColumnDefinitions.Add(new ColumnDefinition());
                     row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     Ellipse dot = new Ellipse { Width = 6, Height = 6, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
-                    dot.SetResourceReference(Shape.FillProperty, s.ViaVpn ? "Accent" : "Idle");
+                    dot.SetResourceReference(Shape.FillProperty, s.Route == "proxy" ? "Accent" : "Idle");
                     row.Children.Add(dot);
-                    TextBlock host = new TextBlock { Text = s.Host + (s.Count > 1 ? " ×" + s.Count : ""), FontSize = 11.5, TextTrimming = TextTrimming.CharacterEllipsis };
+                    var host = new Button { Content = s.Host + (s.Count > 1 ? " ×" + s.Count : ""), HorizontalAlignment = HorizontalAlignment.Left,
+                        MaxWidth = 350, ToolTip = T("Показать маршрут и правило") };
+                    host.SetResourceReference(FrameworkElement.StyleProperty, "GhostButton");
+                    host.Click += delegate
+                    {
+                        var details = s.Connections.GroupBy(c => new { c.Route, c.Rule }).Select(group =>
+                            ConnectionRouteLabel(group.Key.Route) + " ×" + group.Count() + "\n" +
+                            (string.IsNullOrWhiteSpace(group.Key.Rule) ? T("Ядро не сообщило правило.") :
+                                group.Key.Rule == "final" ? T("Маршрут по умолчанию") : group.Key.Rule));
+                        Dialog.Show(window, string.Join("\n\n", details), s.Host, MessageBoxButton.OK, MessageBoxImage.Information);
+                    };
                     Grid.SetColumn(host, 1);
                     row.Children.Add(host);
-                    TextBlock via = new TextBlock { Text = T(s.ViaVpn ? "VPN" : "напрямую") + " · " + Formats.Bytes(s.Bytes), FontSize = 10.5, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-                    via.SetResourceReference(TextBlock.ForegroundProperty, s.ViaVpn ? "AccentHover" : "Faint");
+                    TextBlock via = new TextBlock { Text = ConnectionRouteLabel(s.Route) + " · " + Formats.Bytes(s.Bytes), FontSize = 10.5, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                    via.SetResourceReference(TextBlock.ForegroundProperty, s.Route == "proxy" ? "AccentHover" : "Faint");
                     Grid.SetColumn(via, 2);
                     row.Children.Add(via);
                     body.Children.Add(row);
@@ -304,6 +408,23 @@ namespace ZapretLauncher
                 Border card = new Border { Child = body, CornerRadius = new CornerRadius(14), Padding = new Thickness(14, 10, 14, 10), Margin = new Thickness(0, 0, 0, 6) };
                 card.SetResourceReference(Border.BackgroundProperty, "Card");
                 list.Children.Add(card);
+            }
+        }
+
+        internal static string GroupConnectionRoute(IEnumerable<Vpn.Connection> connections)
+        {
+            string first = connections.First().Route;
+            return connections.All(connection => connection.Route == first) ? first : "mixed";
+        }
+
+        static string ConnectionRouteLabel(string route)
+        {
+            switch (route)
+            {
+                case "proxy": return T("через VPN");
+                case "direct": return T("напрямую");
+                case "mixed": return T("Смешанный");
+                default: return T("Маршрут неизвестен");
             }
         }
 

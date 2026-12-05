@@ -46,10 +46,18 @@ static class Program
 
 static class Installer
 {
-    public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ZapretLauncher";
-    public const string ShortcutName = "Zapret Launcher.lnk";
-    public const string ExeName = "ZapretLauncher.exe";
+#if TEST_BUILD
+    public const string Channel = "ZapretLauncherTest";
+    public const string ProductName = "Zapret Launcher Test";
+    public const string DefaultDirectory = @"C:\ZapretLauncher-Test";
+#else
+    public const string Channel = "ZapretLauncher";
+    public const string ProductName = "Zapret Launcher";
     public const string DefaultDirectory = @"C:\ZapretLauncher";
+#endif
+    public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + Channel;
+    public const string ShortcutName = ProductName + ".lnk";
+    public const string ExeName = "ZapretLauncher.exe";
     static readonly string[] Legacy = { "ZapretLauncher.ps1", "ZapretLauncher.ps1.bak", "Start.bat", "launcher.ico" };   // PowerShell-версия
 
     public static byte[] Resource(string name)
@@ -66,6 +74,18 @@ static class Installer
 
     // Сборку из ресурса можно загрузить только один раз за запуск (повторная загрузка бросает FileLoadException) — запоминаем версию
     static string version;
+    public static string DisplayVersion
+    {
+        get
+        {
+#if TEST_BUILD
+            return Version + "-test";
+#else
+            return Version;
+#endif
+        }
+    }
+
     public static string Version
     {
         get
@@ -79,13 +99,39 @@ static class Installer
 
     public static bool HasLauncher(string dir)
     {
-        return File.Exists(Path.Combine(dir, ExeName)) || File.Exists(Path.Combine(dir, "ZapretLauncher.ps1"));
+        string exe = Path.Combine(dir, ExeName);
+        if (!File.Exists(exe))
+            return MatchesChannel(null) && File.Exists(Path.Combine(dir, "ZapretLauncher.ps1"));
+        try
+        {
+            var assembly = Assembly.ReflectionOnlyLoad(File.ReadAllBytes(exe));
+            var info = assembly.GetCustomAttributesData().FirstOrDefault(item =>
+                item.AttributeType == typeof(AssemblyInformationalVersionAttribute));
+            return MatchesChannel(info == null ? null : info.ConstructorArguments[0].Value as string);
+        }
+        catch (Exception) { return false; }
     }
 
     // Куда ставить нельзя: папку закрывают от изменений без прав администратора (владелец и права — на всё внутри),
     // поэтому не корень диска и не относительный путь, и не чужая непустая папка
     public static bool IsBadPath(string dir) { return !Path.IsPathRooted(dir) || Path.GetPathRoot(dir).TrimEnd('\\') == dir.TrimEnd('\\'); }
-    public static bool IsForeignFolder(string dir) { return Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any() && !HasLauncher(dir); }
+    internal static bool MatchesChannel(string informationalVersion)
+    {
+        bool test = informationalVersion != null && informationalVersion.EndsWith("-test", StringComparison.Ordinal);
+#if TEST_BUILD
+        return test;
+#else
+        return !test;
+#endif
+    }
+
+    public static bool IsForeignFolder(string dir)
+    {
+        for (DirectoryInfo parent = new DirectoryInfo(Path.GetFullPath(dir)).Parent; parent != null; parent = parent.Parent)
+            if (File.Exists(Path.Combine(parent.FullName, ExeName)) || File.Exists(Path.Combine(parent.FullName, "ZapretLauncher.ps1")))
+                return true;
+        return Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any() && !HasLauncher(dir);
+    }
 
     public static string ExistingLocation()
     {
@@ -191,8 +237,8 @@ static class Installer
 
         using (RegistryKey k = Hklm().CreateSubKey(UninstallKey))
         {
-            k.SetValue("DisplayName", "Zapret Launcher");
-            k.SetValue("DisplayVersion", Version);
+            k.SetValue("DisplayName", ProductName);
+            k.SetValue("DisplayVersion", DisplayVersion);
             k.SetValue("Publisher", "Pont1fe (zapret by Flowseal)");
             k.SetValue("DisplayIcon", exe);
             k.SetValue("InstallLocation", dir);
@@ -295,7 +341,7 @@ class SetupForm : Form
 
         Label title = MakeLabel("Zapret Launcher", 100, 26, 420, 32);
         title.Font = new Font("Segoe UI Semibold", 17f);
-        Label sub = MakeLabel(L("Версия ", "Version ") + Installer.Version + L(" · обход блокировок Discord, YouTube и Telegram", " · bypass blocking of Discord, YouTube and Telegram"), 102, 60, 440, 22);
+        Label sub = MakeLabel(L("Версия ", "Version ") + Installer.DisplayVersion + L(" · обход блокировок Discord, YouTube и Telegram", " · bypass blocking of Discord, YouTube and Telegram"), 102, 60, 440, 22);
         sub.ForeColor = Muted;
 
         MakeLabel(L("Папка установки", "Install folder"), 28, 110, 300, 22);
@@ -413,7 +459,7 @@ class SetupForm : Form
             bool launched = Installer.Install(dir, chkDesktop.Checked, chkStart.Checked, chkLaunch.Checked);
             done = true;
             status.ForeColor = Ok;
-            status.Text = L("Готово! Zapret Launcher ", "Done! Zapret Launcher ") + Installer.Version + L(" установлен в ", " is installed to ") + dir +
+            status.Text = L("Готово! Zapret Launcher ", "Done! Zapret Launcher ") + Installer.DisplayVersion + L(" установлен в ", " is installed to ") + dir +
                 (launched ? L(" и запущен.", " and running.") : ".");
             btnInstall.Text = L("Закрыть", "Close");
             btnInstall.Enabled = true;

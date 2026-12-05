@@ -1,4 +1,4 @@
-// Точка входа: один экземпляр (повторный запуск открывает окно), --autostart, --uninstall, --restarted
+﻿// Точка входа: один экземпляр (повторный запуск открывает окно), --autostart, --uninstall, --restarted
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -16,18 +16,25 @@ using System.Windows;
 [assembly: AssemblyDescription("Запуск и автообновление zapret-discord-youtube")]
 [assembly: AssemblyVersion(ZapretLauncher.AppVersion.Value + ".0")]
 [assembly: AssemblyFileVersion(ZapretLauncher.AppVersion.Value + ".0")]
+[assembly: AssemblyInformationalVersion(ZapretLauncher.AppVersion.Display)]
 
 namespace ZapretLauncher
 {
     static class AppVersion
     {
-        public const string Value = "4.1.1";
+        internal static bool IsTest { get { return Display != Value; } }
+        public const string Value = "4.1.2";
+#if TEST_BUILD
+        public const string Display = Value + "-test";
+#else
+        public const string Display = Value;
+#endif
     }
 
     static class App
     {
-        const string MutexName = @"Global\ZapretLauncher";
-        const string ShowEventName = @"Global\ZapretLauncherShow";
+        internal const string MutexName = @"Global\ZapretLauncher";
+        const string ShowEventName = @"Global\" + Consts.TaskName + "Show";
         static Mutex mutex;
         static bool owned;
 
@@ -60,8 +67,8 @@ namespace ZapretLauncher
             if (!created)
             {
                 EventWaitHandle show;
-                if (EventWaitHandle.TryOpenExisting(ShowEventName, out show)) show.Set();
-                else Dialog.Show(null, I18n.T("Лаунчер уже запущен — ищите значок в трее."));
+                if (EventWaitHandle.TryOpenExisting(ShowEventName, out show)) { using (show) show.Set(); }
+                else Dialog.Show(null, I18n.T("Закройте запущенную версию Zapret Launcher и повторите запуск."));
                 return 0;
             }
             owned = true;
@@ -169,10 +176,9 @@ namespace ZapretLauncher
         {
             if (Dialog.Show(null, I18n.T("Удалить Zapret Launcher?\n\nОбход и Telegram-прокси будут остановлены. Удалятся автозапуск, драйвер WinDivert, записи Telegram в hosts, ярлыки и папка ") +
                 Paths.Root + I18n.T(" со всеми файлами."), I18n.T("Удаление Zapret Launcher"), MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return 1;
-            CloseOtherInstances();
             try
             {
-                Remove(true).GetAwaiter().GetResult();
+                RemoveInstalled();
                 Dialog.Show(null, I18n.T("Zapret Launcher удалён."));
                 return 0;
             }
@@ -186,15 +192,27 @@ namespace ZapretLauncher
         // Без вопросов и окон — так удаляют winget и Scoop (QuietUninstallString); итог — код выхода и строка в журнале
         public static int Quiet()
         {
-            CloseOtherInstances();
-            try { Remove(true).GetAwaiter().GetResult(); return 0; }
+            try { RemoveInstalled(); return 0; }
             catch (Exception e) { Log.Write("Не удалось удалить полностью: " + e.Message); return 1; }
+        }
+
+        static void RemoveInstalled()
+        {
+            using (var guard = new Mutex(false, App.MutexName))
+            {
+                CloseOtherInstances();
+                bool acquired;
+                try { acquired = guard.WaitOne(TimeSpan.FromSeconds(4)); } catch (AbandonedMutexException) { acquired = true; }
+                if (!acquired) throw new InvalidOperationException(I18n.T("Закройте запущенную версию Zapret Launcher и повторите запуск."));
+                try { Remove(true).GetAwaiter().GetResult(); }
+                finally { guard.ReleaseMutex(); }
+            }
         }
 
         static void CloseOtherInstances()
         {
             foreach (Process p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Paths.Exe)))
-                if (p.Id != Process.GetCurrentProcess().Id) { try { p.Kill(); p.WaitForExit(3000); } catch { } }
+                if (p.Id != Process.GetCurrentProcess().Id && Util.ProcessAt(p, Paths.Exe)) { try { p.Kill(); p.WaitForExit(3000); } catch { } }
             // и PowerShell-версию лаунчера из той же папки
             try
             {

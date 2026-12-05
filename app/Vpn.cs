@@ -1,4 +1,4 @@
-// Встроенный VPN-клиент: ядро sing-box (SagerNet), ваш сервер или подписка.
+﻿// Встроенный VPN-клиент: ядро sing-box (SagerNet), ваш сервер или подписка.
 // Умная маршрутизация: через VPN идут только выбранные сайты и программы, остальное — напрямую (и через zapret)
 using System;
 using System.Collections.Generic;
@@ -18,27 +18,30 @@ namespace ZapretLauncher
         public string Link { get; set; }
         public string SubscriptionId { get; set; }
         public bool Favorite { get; set; }
+        public bool MissingFromSubscription { get; set; }
     }
 
-    static class Vpn
+    static partial class Vpn
     {
         public const string Repo = "SagerNet/sing-box";
-        public const string InterfaceName = "ZapretVPN";   // имя адаптера VPN — по нему лаунчер отличает свой VPN от чужого
+#if TEST_BUILD
+        public const string InterfaceName = "ZapretVPN-Test";
+#else
+        public const string InterfaceName = "ZapretVPN";
+#endif
         public static readonly string Dir = Path.Combine(Paths.Root, "vpn");
-        public static readonly string Exe = Path.Combine(Dir, "sing-box.exe");
+        static readonly VpnCoreSlot SingBoxCore = new VpnCoreSlot(Path.Combine(Dir, "sing-box.exe"), Path.Combine(Dir, "version.txt"));
+        public static string Exe { get { return SingBoxCore.Exe; } }
         public static readonly string ConfigFile = Path.Combine(Dir, "config.json");
         public static readonly string LogFile = Path.Combine(Dir, "sing-box.log");
-        static readonly string VersionFile = Path.Combine(Dir, "version.txt");
         static readonly string[] Schemes = { "vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://", "anytls://", WireGuard.Scheme, Awg.Scheme };
 
-        public static string Version { get { return File.Exists(VersionFile) && File.Exists(Exe) ? File.ReadAllText(VersionFile).Trim() : null; } }
+        public static string Version { get { return SingBoxCore.Version; } }
 
         public static Process[] Processes()
         {
-            return Process.GetProcessesByName("sing-box").Where(p =>
-            {
-                try { return string.Equals(p.MainModule.FileName, Exe, StringComparison.OrdinalIgnoreCase); } catch { return false; }
-            }).ToArray();
+            lock (testCoreGate)
+                return Process.GetProcessesByName("sing-box").Where(p => !testCores.ContainsKey(p.Id) && Util.ProcessAt(p, Exe)).ToArray();
         }
 
         // sing-box работает (а если его выход — туннель AmneziaWG, то и туннель) или туннель AmneziaWG «весь трафик»
@@ -57,8 +60,20 @@ namespace ZapretLauncher
             return Util.LatestRelease(Repo, n => n.StartsWith("sing-box-") && n.EndsWith(Asset) && !n.Contains("legacy"));
         }
 
-        // Скачивает ядро (с проверкой SHA-256) и кладёт в папку vpn; работающее ядро перезапускать — дело вызывающего
-        public static async Task Install(Release release)
+        internal static Task EnsureInstalled()
+        {
+            if (Version != null) return Task.FromResult(0);
+            return SingBoxCore.InstallIfNeeded(version => version == null,
+                async () => await InstallCore(await Latest(), null, null));
+        }
+
+        public static Task Install(Release release, Func<Task> stop = null, Func<Task> start = null)
+        {
+            return SingBoxCore.InstallIfNeeded(version => version == null || Util.TestNewer(release.Version, version),
+                () => InstallCore(release, stop, start));
+        }
+
+        static async Task InstallCore(Release release, Func<Task> stop, Func<Task> start)
         {
             Log.Write("Скачиваю ядро VPN sing-box " + release.Version + "...");
             string tmp = Path.Combine(Paths.Root, "vpn-download");
@@ -70,10 +85,8 @@ namespace ZapretLauncher
             await Task.Run(() => ZipFile.ExtractToDirectory(zip, extracted));
             string exe = Directory.GetFiles(extracted, "sing-box.exe", SearchOption.AllDirectories).FirstOrDefault();
             if (exe == null) throw new Exception("В архиве sing-box нет sing-box.exe — установка отменена");
-            Directory.CreateDirectory(Dir);
-            foreach (string f in Directory.GetFiles(Path.GetDirectoryName(exe)))
-                File.Copy(f, Path.Combine(Dir, Path.GetFileName(f)), true);
-            File.WriteAllText(VersionFile, release.Version);
+            InstallDirectorySecurity.CreatePrivateDirectory(Dir);
+            await SingBoxCore.Publish(Path.GetDirectoryName(exe), release.Version, stop, start);
             try { Directory.Delete(tmp, true); } catch { }
             Log.Write("Установлено ядро VPN sing-box " + release.Version);
         }
@@ -179,12 +192,12 @@ namespace ZapretLauncher
         // ---------- Xray для ключей с транспортом xhttp (sing-box его не умеет) ----------
         // sing-box держит VPN-адаптер и маршрутизацию, а трафик такого сервера отдаёт локальному Xray (SOCKS на 127.0.0.1)
         public const string XrayRepo = "XTLS/Xray-core";
-        public static readonly string XrayExe = Path.Combine(Dir, "xray.exe");
+        static readonly VpnCoreSlot XrayCore = new VpnCoreSlot(Path.Combine(Dir, "xray.exe"), Path.Combine(Dir, "xray-version.txt"));
+        public static string XrayExe { get { return XrayCore.Exe; } }
         static readonly string XrayConfig = Path.Combine(Dir, "xray.json");
-        static readonly string XrayVersionFile = Path.Combine(Dir, "xray-version.txt");
         static int xrayPort;
 
-        public static string XrayVersion { get { return File.Exists(XrayVersionFile) && File.Exists(XrayExe) ? File.ReadAllText(XrayVersionFile).Trim() : null; } }
+        public static string XrayVersion { get { return XrayCore.Version; } }
 
         public static bool NeedsXray(string link)
         {
@@ -203,7 +216,7 @@ namespace ZapretLauncher
             return Util.LatestRelease(XrayRepo, n => n == asset);
         }
 
-        public static async Task InstallXray(Release release)
+        public static async Task InstallXray(Release release, Func<Task> stop = null, Func<Task> start = null)
         {
             Log.Write("Скачиваю ядро Xray " + release.Version + " для серверов с транспортом xhttp...");
             string tmp = Path.Combine(Paths.Root, "xray-download");
@@ -214,9 +227,8 @@ namespace ZapretLauncher
             await Task.Run(() => ZipFile.ExtractToDirectory(zip, Path.Combine(tmp, "x")));
             string exe = Directory.GetFiles(Path.Combine(tmp, "x"), "xray.exe", SearchOption.AllDirectories).FirstOrDefault();
             if (exe == null) throw new Exception("В архиве Xray нет xray.exe — установка отменена");
-            Directory.CreateDirectory(Dir);
-            File.Copy(exe, XrayExe, true);
-            File.WriteAllText(XrayVersionFile, release.Version.TrimStart('v'));
+            InstallDirectorySecurity.CreatePrivateDirectory(Dir);
+            await XrayCore.Publish(Path.GetDirectoryName(exe), release.Version.TrimStart('v'), stop, start);
             try { Directory.Delete(tmp, true); } catch { }
             Log.Write("Установлено ядро Xray " + release.Version);
         }
@@ -283,10 +295,8 @@ namespace ZapretLauncher
 
         static Process[] XrayProcesses()
         {
-            return Process.GetProcessesByName("xray").Where(p =>
-            {
-                try { return string.Equals(p.MainModule.FileName, XrayExe, StringComparison.OrdinalIgnoreCase); } catch { return false; }
-            }).ToArray();
+            lock (testCoreGate)
+                return Process.GetProcessesByName("xray").Where(p => !testCores.ContainsKey(p.Id) && Util.ProcessAt(p, XrayExe)).ToArray();
         }
 
         static int FreePort()
@@ -303,7 +313,7 @@ namespace ZapretLauncher
         {
             if (XrayVersion == null) await InstallXray(await XrayLatest());
             xrayPort = FreePort();
-            File.WriteAllText(XrayConfig, BuildXrayConfig(link, xrayPort), new UTF8Encoding(false));
+            Util.WritePrivateText(XrayConfig, BuildXrayConfig(link, xrayPort));
             string error = await Task.Run(() => CheckXray(XrayConfig));
             if (error != null) throw new Exception("Настройки Xray не прошли проверку: " + error);
             Process proc = Process.Start(new ProcessStartInfo(XrayExe, "run -c \"" + XrayConfig + "\"") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Dir });
@@ -693,13 +703,13 @@ namespace ZapretLauncher
                 int[] ms = await Task.WhenAll(tested.Select(i => Delay(port, secret, "s" + i)));
                 for (int j = 0; j < tested.Count; j++) result[tested[j]] = ms[j];
             }
-            finally { try { proc.Kill(); } catch { } KillAll(xrays); }
+            finally { StopTestCore(proc); KillAll(xrays); }
             return result;
         }
 
         static async Task InstallTestCores(IList<VpnServer> servers)
         {
-            if (Version == null) await Install(await Latest());
+            await EnsureInstalled();
             if (servers.Any(s => NeedsXray(s.Link)) && XrayVersion == null) await InstallXray(await XrayLatest());
         }
 
@@ -753,11 +763,44 @@ namespace ZapretLauncher
             return new JavaScriptSerializer().Serialize(cfg);
         }
 
+        static readonly object testCoreGate = new object();
+        static readonly Dictionary<int, Process> testCores = new Dictionary<int, Process>();
+
+        static void StopTestCore(Process process)
+        {
+            if (process == null) return;
+            lock (testCoreGate)
+            {
+                int id = process.Id;
+                try { if (!process.HasExited) { process.Kill(); process.WaitForExit(2000); } }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                if (process.HasExited) testCores.Remove(id);
+            }
+        }
+
+        internal static void StopTestCores()
+        {
+            Process[] running;
+            lock (testCoreGate) running = testCores.Values.ToArray();
+            foreach (var process in running) StopTestCore(process);
+        }
+
         static Process StartTestCore(string file, string config)
         {
             string path = Path.Combine(Dir, file);
-            File.WriteAllText(path, config, new UTF8Encoding(false));
-            return Process.Start(new ProcessStartInfo(Exe, "run -c \"" + path + "\" -D \"" + Dir + "\"") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Dir });
+            Util.WritePrivateText(path, config);
+            return StartTestProcess(Exe, "run -c \"" + path + "\" -D \"" + Dir + "\"");
+        }
+
+        static Process StartTestProcess(string exe, string args)
+        {
+            lock (testCoreGate)
+            {
+                var process = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Dir });
+                testCores.Add(process.Id, process);
+                return process;
+            }
         }
 
         // Ждём, пока тестовое ядро начнёт отвечать (до 6 секунд); false — ядро сразу остановилось
@@ -805,7 +848,7 @@ namespace ZapretLauncher
                     if (progress != null) progress(i, result[i]);
                 }
             }
-            finally { try { proc.Kill(); } catch { } KillAll(xrays); }
+            finally { StopTestCore(proc); KillAll(xrays); }
             return result;
         }
 
@@ -843,7 +886,7 @@ namespace ZapretLauncher
             catch { return -1; }
         }
 
-        static void KillAll(IEnumerable<Process> procs) { foreach (Process p in procs) { try { p.Kill(); } catch { } } }
+        static void KillAll(IEnumerable<Process> procs) { foreach (Process p in procs) StopTestCore(p); }
 
         // Временный Xray для проверки одного сервера xhttp: SOCKS на свободном порту; outbound — как до него дойти из тестового ядра
         static Process StartTestXray(string link, int index, out Dictionary<string, object> outbound)
@@ -853,8 +896,8 @@ namespace ZapretLauncher
             {
                 int port = FreePort();
                 string path = Path.Combine(Dir, "xray-test-" + index + ".json");
-                File.WriteAllText(path, BuildXrayConfig(link, port), new UTF8Encoding(false));
-                Process p = Process.Start(new ProcessStartInfo(XrayExe, "run -c \"" + path + "\"") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Dir });
+                Util.WritePrivateText(path, BuildXrayConfig(link, port));
+                Process p = StartTestProcess(XrayExe, "run -c \"" + path + "\"");
                 outbound = new Dictionary<string, object> { { "type", "socks" }, { "server", "127.0.0.1" }, { "server_port", port }, { "version", "5" } };
                 return p;
             }
@@ -869,23 +912,28 @@ namespace ZapretLauncher
         }
 
         // Текущие соединения через ядро: сайт, программа, через VPN или напрямую
-        public class Connection { public string Host, Process, ProcessPath; public bool ViaVpn; public long Bytes; public DateTime Start; }
+        public class Connection { public string Host, Process, ProcessPath, Route, Rule; public long Bytes; public DateTime Start; }
 
         public static async Task<List<Connection>> Connections()
         {
             List<Connection> list = new List<Connection>();
-            if (apiPort == 0) return list;
+            if (apiPort == 0) return null;
             try
             {
-                string json = await ApiGet(apiPort, apiSecret, "/connections", 2000);
-                Dictionary<string, object> d = json == null ? null : new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json) as Dictionary<string, object>;
-                object[] conns = d == null ? null : d["connections"] as object[];
-                if (conns == null) return list;
+                int port = apiPort;
+                string json = await ApiGet(port, apiSecret, "/connections", 2000);
+                if (port != apiPort || json == null) return null;
+                var d = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json) as Dictionary<string, object>;
+                object value;
+                object[] conns = d != null && d.TryGetValue("connections", out value) ? value as object[] : null;
+                if (conns == null) return null;
                 foreach (object o in conns)
                 {
                     Dictionary<string, object> c = o as Dictionary<string, object>;
                     if (c == null) continue;
-                    Dictionary<string, object> m = c["metadata"] as Dictionary<string, object> ?? new Dictionary<string, object>();
+                    if (!c.TryGetValue("metadata", out value)) continue;
+                    var m = value as Dictionary<string, object>;
+                    if (m == null) continue;
                     object[] chains = c.ContainsKey("chains") ? c["chains"] as object[] : null;
                     string host = S(m, "host").Length > 0 ? S(m, "host") : S(m, "destinationIP");
                     string proc = Path.GetFileName(S(m, "processPath"));
@@ -894,14 +942,20 @@ namespace ZapretLauncher
                     list.Add(new Connection
                     {
                         Host = host + (S(m, "destinationPort").Length > 0 && S(m, "destinationPort") != "443" && S(m, "destinationPort") != "80" ? ":" + S(m, "destinationPort") : ""),
-                        Process = proc, ProcessPath = S(m, "processPath"), ViaVpn = chains != null && chains.Any(x => "proxy".Equals(x)),
+                        Process = proc, ProcessPath = S(m, "processPath"), Route = ConnectionRoute(chains), Rule = S(c, "rule"),
                         Bytes = Convert.ToInt64(c.ContainsKey("download") ? c["download"] : 0) + Convert.ToInt64(c.ContainsKey("upload") ? c["upload"] : 0),
                         Start = start,
                     });
                 }
             }
-            catch { }
+            catch { return null; }
             return list;
+        }
+
+        internal static string ConnectionRoute(object[] chains)
+        {
+            if (chains != null && chains.Any(value => "proxy".Equals(value) || (value is string && ((string)value).StartsWith("app-out-", StringComparison.Ordinal)))) return "proxy";
+            return chains != null && chains.Contains("direct") ? "direct" : "unknown";
         }
 
         // ---------- Подписка: список серверов и сведения о трафике и сроке (заголовок subscription-userinfo) ----------
@@ -1012,7 +1066,16 @@ namespace ZapretLauncher
 
         public static string BuildConfig(VpnServer server, string mode, IList<string> domains, IList<string> apps)
         {
+            ProfileProbe probe;
+            return BuildProfileConfig(server, mode, domains, apps, new VpnAppProfile[0], new VpnServer[0], 0, null, out probe);
+        }
+
+        internal static string BuildProfileConfig(VpnServer server, string mode, IList<string> domains, IList<string> apps,
+            VpnAppProfile[] profiles, IList<VpnServer> available, int probePort, string probeSecret, out ProfileProbe probe)
+        {
             bool all = mode == "all", ru = mode == "ru";
+            bool hasPinnedApps = profiles.Any(profile => profile.Server != VpnAppProfile.Direct);
+            bool dualStack = hasPinnedApps && !Awg.IsAwg(server.Link);
             Func<Dictionary<string, object>, Dictionary<string, object>> viaVpn = r => { r["outbound"] = "proxy"; return r; };
             List<object> routeRules = new List<object>
             {
@@ -1020,11 +1083,26 @@ namespace ZapretLauncher
                 new Dictionary<string, object> { { "protocol", "dns" }, { "action", "hijack-dns" } },
                 // проверка серверов (отдельное ядро и временные Xray), сам Xray и туннель AmneziaWG ходят к серверам напрямую — иначе трафик пошёл бы по кругу через VPN
                 new Dictionary<string, object> { { "process_name", new[] { "sing-box.exe", "xray.exe", "amneziawg.exe" } }, { "outbound", "direct" } },
-                new Dictionary<string, object> { { "ip_is_private", true }, { "outbound", "direct" } },
             };
             // служба AmneziaWG — системная, её имя процесса sing-box может и не узнать: сервер туннеля — напрямую ещё и по адресу
             string[] awgServer = Awg.IsAwg(server.Link) ? Awg.EndpointIps(Awg.ConfOf(server.Link)) : new string[0];
-            if (awgServer.Length > 0) routeRules.Insert(3, new Dictionary<string, object> { { "ip_cidr", awgServer.Select(ip => ip + "/32").ToArray() }, { "outbound", "direct" } });
+            if (awgServer.Length > 0) routeRules.Insert(3, new Dictionary<string, object> { { "ip_cidr", awgServer.Select(ip => ip + (ip.IndexOf(':') >= 0 ? "/128" : "/32")).ToArray() }, { "outbound", "direct" } });
+            var outbounds = new List<object>();
+            var endpoints = new List<object>();
+            var inbounds = new List<object>();
+            bool wg = WireGuard.IsLink(server.Link);
+            if (wg) endpoints.Add(WireGuard.FromLink(server.Link));
+            else outbounds.Add(Awg.IsAwg(server.Link) ? Awg.ChainOutbound(Awg.ConfOf(server.Link)) : BuildOutbound(server.Link));
+            outbounds.Add(new Dictionary<string, object> { { "type", "direct" }, { "tag", "direct" } });
+            probe = AddAppProfiles(profiles, available, probePort, probeSecret, routeRules, outbounds, endpoints, inbounds);
+            // An unattributed TUN flow cannot safely fall through to a direct or different exit.
+            if (hasPinnedApps)
+                routeRules.Add(new Dictionary<string, object> { { "type", "logical" }, { "mode", "and" },
+                    { "rules", new object[] {
+                        new Dictionary<string, object> { { "inbound", new[] { "tun-in" } } },
+                        new Dictionary<string, object> { { "process_path_regex", ".+" }, { "invert", true } }
+                    } }, { "action", "reject" } });
+            routeRules.Add(new Dictionary<string, object> { { "ip_is_private", true }, { "outbound", "direct" } });
             List<object> dnsRules = new List<object>();
             if (!all)
             {
@@ -1063,21 +1141,18 @@ namespace ZapretLauncher
 
             Dictionary<string, object> tun = new Dictionary<string, object>
             {
-                { "type", "tun" }, { "tag", "tun-in" }, { "interface_name", InterfaceName }, { "address", new[] { "172.19.0.1/30" } },
+                { "type", "tun" }, { "tag", "tun-in" }, { "interface_name", InterfaceName }, { "address", dualStack ? new[] { "172.19.0.1/30", "fd4a:5a50:5245:5400::1/126" } : new[] { "172.19.0.1/30" } },
                 { "mtu", 9000 }, { "auto_route", true }, { "strict_route", all || ru }, { "stack", "mixed" },
             };
             // туннель AmneziaWG выбирает сеть для своих пакетов по маршруту «для всего» (0.0.0.0/0). Если его займёт sing-box,
             // пакеты туннеля пойдут по кругу через sing-box и VPN не заработает. Поэтому трафик забираем двумя половинами —
             // всё так же идёт через sing-box, а маршрут «для всего» остаётся у настоящей сети
             if (Awg.IsAwg(server.Link)) tun["route_address"] = new[] { "0.0.0.0/1", "128.0.0.0/1" };
+            inbounds.Insert(0, tun);
             List<object> dnsServers = new List<object>();
-            bool wg = WireGuard.IsLink(server.Link);
             string wgDns = wg ? WireGuard.Dns(server.Link) : null;
             dnsServers.Add(new Dictionary<string, object> { { "type", wgDns == null ? "https" : "udp" }, { "tag", "remote" }, { "server", wgDns ?? "1.1.1.1" }, { "detour", "proxy" } });
             dnsServers.Add(new Dictionary<string, object> { { "type", "local" }, { "tag", "local" } });
-            List<object> outbounds = new List<object>();
-            if (!wg) outbounds.Add(Awg.IsAwg(server.Link) ? Awg.ChainOutbound(Awg.ConfOf(server.Link)) : BuildOutbound(server.Link));
-            outbounds.Add(new Dictionary<string, object> { { "type", "direct" }, { "tag", "direct" } });
 
             Dictionary<string, object> cfg = new Dictionary<string, object>
             {
@@ -1087,13 +1162,13 @@ namespace ZapretLauncher
                         { "servers", dnsServers.ToArray() },
                         { "rules", dnsRules.ToArray() },
                         { "final", all || ru ? "remote" : "local" },
-                        { "strategy", "ipv4_only" },
+                        { "strategy", dualStack ? "prefer_ipv4" : "ipv4_only" },
                     } },
-                { "inbounds", new object[] { tun } },
+                { "inbounds", inbounds.ToArray() },
                 { "outbounds", outbounds.ToArray() },
                 { "route", route },
             };
-            if (wg) cfg["endpoints"] = new[] { WireGuard.FromLink(server.Link) };
+            if (endpoints.Count > 0) cfg["endpoints"] = endpoints.ToArray();
             Dictionary<string, object> experimental = new Dictionary<string, object>();
             if (apiPort > 0) experimental["clash_api"] = new Dictionary<string, object> { { "external_controller", "127.0.0.1:" + apiPort }, { "secret", apiSecret } };
             if (ru) experimental["cache_file"] = new Dictionary<string, object> { { "enabled", true }, { "path", Path.Combine(Dir, "cache.db") } };   // базы не скачиваются заново при каждом запуске
@@ -1110,17 +1185,18 @@ namespace ZapretLauncher
         }
 
         // Запуск: конфигурация → проверка → ядро в фоне; ждём, пока появится адаптер VPN
-        public static async Task Start(VpnServer server, string mode, IList<string> domains, IList<string> apps)
+        public static async Task Start(VpnServer server, string mode, IList<string> domains, IList<string> apps,
+            VpnAppProfile[] profiles, IList<VpnServer> available)
         {
             // AmneziaWG: в режиме «Весь трафик» — только его туннель; в остальных — туннель без маршрутов как выход для sing-box
             bool awg = Awg.IsAwg(server.Link);
-            if (awg && mode == "all")
+            if (awg && mode == "all" && profiles.Length == 0)
             {
                 await Stop();
                 await Awg.Start(server, false);
                 return;
             }
-            if (Version == null) await Install(await Latest());
+            await EnsureInstalled();
             await Stop();
             if (awg) await Awg.Start(server, true);
             Exception error = null;
@@ -1128,7 +1204,11 @@ namespace ZapretLauncher
             {
                 NewApiEndpoint();
                 if (NeedsXray(server.Link)) await StartXray(server.Link);
-                await StartCore(BuildConfig(server, mode, domains, apps));
+                ProfileProbe probe;
+                string config = BuildProfileConfig(server, mode, domains, apps, profiles, available,
+                    profiles.Any(profile => profile.Server != VpnAppProfile.Direct) ? FreePort() : 0, Guid.NewGuid().ToString("N"), out probe);
+                await StartCore(config);
+                activeProfileProbe = probe;
             }
             catch (Exception e) { error = e; }
             if (error == null) return;
@@ -1144,7 +1224,7 @@ namespace ZapretLauncher
 
         static async Task StartCore(string config)
         {
-            File.WriteAllText(ConfigFile, config, new UTF8Encoding(false));
+            Util.WritePrivateText(ConfigFile, config);
             string error = await Task.Run(() => Check(ConfigFile));
             if (error != null) throw new Exception("Настройки VPN не прошли проверку: " + error);
             // прошлый журнал ядра оставляем рядом: после переключения сервера ещё видно, что было не так
@@ -1175,6 +1255,7 @@ namespace ZapretLauncher
 
         public static async Task Stop()
         {
+            activeProfileProbe = null;
             Process[] procs = Processes();
             procs = procs.Concat(XrayProcesses()).ToArray();
             foreach (Process p in procs) { try { p.Kill(); } catch { } }

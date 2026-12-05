@@ -1,4 +1,4 @@
-// Связь с Windows: значки, ярлыки, запись в «Установленных приложениях», тёмное меню трея, самообновление
+﻿// Связь с Windows: значки, ярлыки, запись в «Установленных приложениях», тёмное меню трея, самообновление
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -260,7 +260,7 @@ namespace ZapretLauncher
     static class TaskbarMenu
     {
         public static readonly string Helper = Path.Combine(Paths.Root, "ZapretLauncherCmd.exe");
-        public static readonly string CommandFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ZapretLauncher", "command.txt");
+        public static readonly string CommandFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), Consts.TaskName, "command.txt");
 
         // Помощник лежит внутри лаунчера; кладём его рядом, если его нет или он от другой версии
         public static void EnsureHelper()

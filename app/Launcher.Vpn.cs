@@ -1,4 +1,4 @@
-// Встроенный VPN: подключение, серверы, пинг, трафик, подписки, ключи из буфера обмена и QR-кода
+﻿// Встроенный VPN: подключение, серверы, пинг, трафик, подписки, ключи из буфера обмена и QR-кода
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -32,7 +32,7 @@ namespace ZapretLauncher
         VpnServer CurrentServer { get { return cfg.VpnServers.Count == 0 ? null : cfg.VpnServers[Math.Min(cfg.VpnSelected, cfg.VpnServers.Count - 1)]; } }
 
         // Сервер AmneziaWG в режиме «Весь трафик» работает без sing-box: журнала соединений нет, sing-box ему не нужен
-        bool AwgDirect { get { return CurrentServer != null && Awg.IsAwg(CurrentServer.Link) && cfg.VpnMode == "all"; } }
+        bool AwgDirect { get { return CurrentServer != null && Awg.IsAwg(CurrentServer.Link) && cfg.VpnMode == "all" && ActiveAppProfiles().Length == 0; } }
 
         // С каким сервером и в каком режиме VPN подключён на самом деле. Выбранный в списке сервер может отличаться
         // (выбрали, пока VPN переподключался) — тогда сторож VPN переподключает, а карточка пишет «переподключается»
@@ -345,23 +345,28 @@ namespace ZapretLauncher
             string key = VpnKey();
             int revision = vpnRouteRevision;
             string mode = cfg.VpnMode;
-            string[] domains = cfg.VpnDomains.ToArray(), apps = cfg.VpnApps.ToArray();
-            string[] scope = cfg.VpnKillSwitch ? VpnFirewall.AppScope(cfg.VpnProtectedApps) : new string[0];
+            string[] domains = cfg.VpnDomains.ToArray();
+            string[] apps = EffectiveVpnApps(cfg.VpnApps, vpnTrialPath, vpnTrialUntil, DateTime.UtcNow, mode);
+            var profiles = ActiveAppProfiles();
+            string[] scope = ProtectedVpnPaths(cfg.VpnKillSwitch, profiles);
             bool protect = scope.Length > 0;
             apps = apps.Union(scope, StringComparer.OrdinalIgnoreCase).ToArray();
-            if (!protect && VpnFirewall.Enabled) VpnFirewall.Clear();
+            if (cfg.VpnKillSwitch && cfg.VpnProtectedApps.Count > 0 && !protect)
+                throw new InvalidOperationException(T("Укажите путь к защищённому приложению."));
+            if (!protect && (VpnFirewall.Enabled || vpnFirewallStartupFailed)) VpnFirewall.Clear();
             if (protect)
             {
                 VpnFirewall.ApplyScoped(true, 0, scope);
                 cfg.VpnOn = true;
                 cfg.Save();
-                if (!(mode == "all" && Awg.IsAwg(server.Link)) && Vpn.Version == null) await Vpn.Install(await Vpn.Latest());
+                if (!(mode == "all" && Awg.IsAwg(server.Link) && profiles.Length == 0)) await Vpn.EnsureInstalled();
                 if (Awg.IsAwg(server.Link) && Awg.Version == null) await Awg.Install(await Awg.Latest());
                 if (Vpn.NeedsXray(server.Link) && Vpn.XrayVersion == null) await Vpn.InstallXray(await Vpn.XrayLatest());
             }
             if (revision != vpnRouteRevision) { vpnRestartPending = true; return; }
             if (protect) VpnFirewall.ApplyScoped(true, 0, scope);
-            await Vpn.Start(server, mode, domains, apps);
+            vpnFirewallStartupFailed = false;
+            await Vpn.Start(server, mode, domains, apps, profiles, cfg.VpnServers.ToArray());
             if (revision != vpnRouteRevision)
             {
                 cfg.VpnOn = true;
@@ -390,6 +395,7 @@ namespace ZapretLauncher
             }
             vpnActive = key;
             vpnAppliedRevision = revision;
+            appliedProfileServers = ProfileServerFingerprint();
             vpnRunning = true;
             vpnLocked = false;
             vpnLockShown = false;
@@ -471,9 +477,11 @@ namespace ZapretLauncher
         async Task StopVpn()
         {
             ResetVpnHealth();
+            vpnTrialPath = null;
             cfg.VpnOn = false;
             cfg.Save();
             await Task.Run(() => VpnFirewall.Clear());
+            vpnFirewallStartupFailed = false;
             await Vpn.Stop();
             vpnRunning = false;
             vpnActive = null;
@@ -514,10 +522,11 @@ namespace ZapretLauncher
         }
 
         // Изменились серверы, режим или списки — работающий VPN перезапускаем с новыми настройками
-        async Task ApplyVpnChanges()
+        async Task ApplyVpnChanges(bool persist = true)
         {
+            if (!cfg.VpnOn || cfg.VpnMode != "split") vpnTrialPath = null;
             vpnRouteRevision++;
-            cfg.Save();
+            if (persist) cfg.Save();
             RefreshVpnUi();
             // по cfg.VpnOn, а не vpnRunning: пока VPN переподключается, vpnRunning на мгновение false — и смена сервера терялась
             if (!cfg.VpnOn) return;
@@ -528,8 +537,9 @@ namespace ZapretLauncher
         // Ядро VPN упало, а VPN должен работать — перезапускаем (не чаще раза в 30 секунд, после двух неудач — сдаёмся)
         async Task VpnGuard()
         {
-            if (busy || quitting) return;
+            if (busy || quitting || vpnFirewallStartupFailed) return;
             vpnRunning = Vpn.Running;
+            RefreshProtectedAppStatuses();
             vpnLocked = !vpnRunning && (Vpn.Locked || (cfg.VpnOn && VpnFirewall.Enabled));
             if (cfg.VpnOn && VpnSwitching && !busy && !vpnRestartPending)
             {
@@ -580,7 +590,7 @@ namespace ZapretLauncher
             try { await StartVpn(quiet); }
             catch (Exception e) { error = e; }
             if (error == null) return;
-            if (!cfg.VpnKillSwitch || !VpnFirewall.Enabled) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+            if (!VpnFirewall.Enabled) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
             LockVpn(error.Message);
         }
 
@@ -589,18 +599,22 @@ namespace ZapretLauncher
         bool vpnLockShown;   // о блокировке уже сообщили — при каждой новой попытке подключиться не повторяем
         bool vpnCheckAfterResume;
 
-        void ApplyVpnFirewall(bool enabled)
+        void ApplyVpnFirewall(bool enabled, bool allNetworks = false)
         {
-            string[] scope = VpnFirewall.AppScope(cfg.VpnProtectedApps);
-            bool active = enabled && scope.Length > 0;
-            VpnFirewall.ApplyScoped(active, 0, scope);
+            IEnumerable<VpnAppProfile> profiles = cfg.VpnOn
+                ? (allNetworks ? (IEnumerable<VpnAppProfile>)cfg.VpnAppProfiles : ActiveAppProfiles()) : new VpnAppProfile[0];
+            string[] scope = ProtectedVpnPaths(enabled, profiles);
+            if (enabled && cfg.VpnProtectedApps.Count > 0 && scope.Length == 0)
+                throw new InvalidOperationException(T("Укажите путь к защищённому приложению."));
+            VpnFirewall.ApplyScoped(scope.Length > 0, 0, scope);
+            vpnFirewallStartupFailed = false;
         }
 
         void LockVpn(string reason)
         {
             try
             {
-                ApplyVpnFirewall(true);
+                ApplyVpnFirewall(cfg.VpnKillSwitch);
             }
             catch (Exception e)
             {
@@ -622,10 +636,13 @@ namespace ZapretLauncher
             Notify(T("VPN не работает") + " — " + T(LockText()));
         }
 
-        bool VpnProtectionBlocking { get { return VpnFirewall.Enabled && !vpnRunning; } }
+        bool vpnFirewallStartupFailed;
+        string appliedProfileServers;
+        bool VpnProtectionBlocking { get { return VpnFirewall.Enabled && (!vpnRunning || !VpnFirewall.AllowsTunnel); } }
 
         string VpnProtectionStatus()
         {
+            if (vpnFirewallStartupFailed && cfg.VpnKillSwitch) return T("Не удалось восстановить защиту VPN. Повторите подключение вручную.");
             if (VpnProtectionBlocking) return T(LockText());
             if (VpnFirewall.Enabled)
                 return T("Защита активна для выбранных программ");
@@ -698,6 +715,8 @@ namespace ZapretLauncher
                 feed.Info = info;
                 feed.Updated = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
                 Text("VpnInfo").Text = feed.Host + " · " + T("Подписка обновлена, серверов") + ": " + found.Count;
+                if (CurrentServer != null && CurrentServer.MissingFromSubscription && CurrentServer.SubscriptionId == feed.Id)
+                    Text("VpnInfo").Text += " · " + T("Сервер исчез из подписки") + ". " + T("Выберите замену.");
                 await SaveSubscriptionChanges(selected);
                 if (cfg.VpnSubscriptions.Contains(feed)) WarnSubscription(feed);
                 return true;
@@ -710,10 +729,17 @@ namespace ZapretLauncher
             finally { subscriptionDownloads.Remove(feed.Url); }
         }
 
+        string ProfileServerFingerprint()
+        {
+            var used = new HashSet<string>(ActiveAppProfiles().Select(profile => profile.Server));
+            return string.Join("|", ProfileServers().Select(server => VpnAppProfile.ServerId(server.Link)).Where(used.Contains).OrderBy(id => id));
+        }
+
         async Task SaveSubscriptionChanges(VpnServer previous)
         {
             VpnServer selected = CurrentServer;
-            if ((previous == null ? null : previous.Link) == (selected == null ? null : selected.Link))
+            bool profileServersChanged = cfg.VpnOn && (appliedProfileServers ?? "") != ProfileServerFingerprint();
+            if ((previous == null ? null : previous.Link) == (selected == null ? null : selected.Link) && !profileServersChanged)
             {
                 cfg.Save();
                 RefreshVpnUi();
@@ -788,8 +814,9 @@ namespace ZapretLauncher
             flag.Margin = new Thickness(0, 0, 11, 0);
             row.Children.Add(flag);
             VpnSubscription source = cfg.VpnSubscriptions.FirstOrDefault(feed => feed.Id == s.SubscriptionId);
-            TextBlock name = new TextBlock { Text = Vpn.DisplayName(s.Name), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
-                                             ToolTip = source == null ? s.Link.Substring(0, s.Link.IndexOf("://") + 3) + "…" : SubscriptionTitle(source),
+            string missing = s.MissingFromSubscription ? T("Сервер исчез из подписки") : null;
+            TextBlock name = new TextBlock { Text = Vpn.DisplayName(s.Name) + (missing == null ? "" : " · " + missing), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
+                                             ToolTip = missing ?? (source == null ? s.Link.Substring(0, s.Link.IndexOf("://") + 3) + "…" : SubscriptionTitle(source)),
                                              Margin = new Thickness(0, 0, SpeedOf(s) > 0 ? 150 : vpnPing.ContainsKey(s.Link) ? 70 : 4, 0) };
             if (selected) name.FontWeight = FontWeights.SemiBold;
             Grid.SetColumn(name, 1);
@@ -864,6 +891,12 @@ namespace ZapretLauncher
         async Task RemoveVpnServers(VpnServer server, VpnSubscription feed)
         {
             VpnServer selected = CurrentServer;
+            if (cfg.VpnOn && !cfg.VpnServers.Any(item => feed == null ? item != server : item.SubscriptionId != feed.Id) &&
+                ProtectedVpnPaths(false, ActiveAppProfiles()).Length > 0)
+            {
+                Ask("Перед удалением последнего сервера отключите VPN или удалите закреплённые профили приложений.");
+                return;
+            }
             if (feed == null) cfg.VpnServers.Remove(server);
             else
             {

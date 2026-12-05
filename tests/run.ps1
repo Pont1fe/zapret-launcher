@@ -1,4 +1,5 @@
-﻿param([string]$Exe = (Join-Path $PSScriptRoot '..\dist\ZapretLauncher.exe'))
+﻿param([string]$Exe = (Join-Path $PSScriptRoot '..\dist\ZapretLauncher.exe'),
+      [string]$Setup = (Join-Path (Split-Path $Exe) 'ZapretLauncherSetup.exe'))
 # Тесты логики лаунчера: вызывают чистые функции собранного exe через reflection.
 # Окно не открывается, лаунчер не запускается, winws, VPN, hosts и настройки не трогаются — поэтому тесты безопасно
 # запускать и в GitHub Actions, и на компьютере с работающим лаунчером. Не добавляйте сюда вызовы, которые что-то меняют в системе.
@@ -267,6 +268,14 @@ Section 'Несколько VPN-подписок' {
         Check 'обновление затрагивает одну подписку' ($config.VpnServers.Link -join ',') 'vless://manual,vless://new,vless://other'
         $safe = Call Report SanitizeVpn 'https://first.example/private-a https://second.example/private-b#fragment' $config
         Check 'в отчёте скрыты ссылки всех подписок' $safe '<подписка> <подписка>'
+        $config.VpnSelected = 1
+        $config.VpnOn = $true
+        $servers.Clear()
+        $nextServer = [Activator]::CreateInstance((TypeOf VpnServer))
+        $nextServer.Link = 'vless://newest'; $servers.Add($nextServer)
+        $replace.Invoke($first, @($config, $servers))
+        Check 'активный сервер сохраняется после исчезновения из подписки' $config.VpnServers[$config.VpnSelected].Link 'vless://new'
+        Check 'пропавший сервер получает отметку' $config.VpnServers[$config.VpnSelected].MissingFromSubscription 'True'
         $config.VpnServers[2].Favorite = $true
         $config.Save()
         Check 'избранный сервер сохраняется после перезапуска' (Call Config Load).VpnServers[2].Favorite 'True'
@@ -458,7 +467,7 @@ Section 'AmneziaWG' {
     Check 'файл туннеля-выхода проходит проверку' (@((Call Awg Check $chain).Keys).Count -gt 0) 'True'
     foreach ($mode in 'split', 'ru') {
         $sb = (Call Vpn BuildConfig $de $mode (List 'spotify.com') (List 'Spotify.exe')) | ConvertFrom-Json
-        Check "$($mode): трафик VPN — в адаптер AmneziaWG от его адреса" ("{0} {1} {2} {3}" -f $sb.outbounds[0].tag, $sb.outbounds[0].type, $sb.outbounds[0].bind_interface, $sb.outbounds[0].inet4_bind_address) 'proxy direct ZapretAWG 10.8.1.2'
+        Check "$($mode): трафик VPN — в адаптер AmneziaWG от его адреса" ("{0} {1} {2} {3}" -f $sb.outbounds[0].tag, $sb.outbounds[0].type, $sb.outbounds[0].bind_interface, $sb.outbounds[0].inet4_bind_address) ("proxy direct " + (TypeOf Awg).GetField('ChainTunnel').GetRawConstantValue() + " 10.8.1.2")
         Check "$($mode): сам туннель AmneziaWG — напрямую" (@($sb.route.rules | Where-Object { $_.process_name -contains 'amneziawg.exe' -and $_.outbound -eq 'direct' }).Count) '1'
     }
     $sbRu = (Call Vpn BuildConfig $de 'ru' (List) (List)) | ConvertFrom-Json
@@ -467,6 +476,9 @@ Section 'AmneziaWG' {
     Check 'правило по адресу — раньше правил VPN' ([array]::IndexOf(@($sbRu.route.rules), $first[0]) -lt [array]::IndexOf(@($sbRu.route.rules), @($sbRu.route.rules | Where-Object { $_.rule_set })[0])) 'True'
     Check 'адрес сервера из файла' ((Call Awg EndpointIps $conf) -join ',') '203.0.113.5'
     Check 'адрес сервера IPv6 в скобках' ((Call Awg EndpointIps "[Interface]`nPrivateKey=a`nAddress=10.0.0.2/32`n[Peer]`nPublicKey=b`nEndpoint = [2001:db8::5]:51820") -join ',') '2001:db8::5'
+    $ipv6 = Call Awg FromConf ($conf -replace '203\.0\.113\.5:51820','[2001:db8::7]:51820') 'ipv6.conf'
+    $ipv6Config = (Call Vpn BuildConfig $ipv6 'split' (List) (List)) | ConvertFrom-Json
+    Check 'IPv6-исключение охватывает только адрес сервера' (($ipv6Config.route.rules | Where-Object ip_cidr).ip_cidr -join ',') '2001:db8::7/128'
     Check 'адрес туннеля из файла' (Call Awg TunnelAddress ($conf -replace 'Address = 10.8.1.2/32', 'Address = 10.8.1.2/32, fd00::2/128')) '10.8.1.2'
     Check 'адрес туннеля: только IPv6 — нет' ($null -eq (Call Awg TunnelAddress ($conf -replace 'Address = 10.8.1.2/32', 'Address = fd00::2/128'))) 'True'
     Check 'sing-box забирает трафик половинами — маршрут «для всего» остаётся у сети' ($sbRu.inbounds[0].route_address -join ',') '0.0.0.0/1,128.0.0.0/1'
@@ -505,7 +517,9 @@ Section 'Конфигурация VPN' {
 Section 'Telegram в hosts' {
     $hosts = "127.0.0.1 localhost`r`n# моя строка`r`n"
     $on = Call Telegram BuildHosts $hosts $true
-    Check 'блок добавлен в конец' ($on.StartsWith($hosts.TrimEnd() + "`r`n`r`n# BEGIN ZapretLauncher Telegram`r`n") -and $on.EndsWith("# END ZapretLauncher Telegram`r`n")) 'True'
+    $begin = (TypeOf Consts).GetField('HostsBegin').GetRawConstantValue()
+    $end = (TypeOf Consts).GetField('HostsEnd').GetRawConstantValue()
+    Check 'блок добавлен в конец' ($on.StartsWith($hosts.TrimEnd() + "`r`n`r`n$begin`r`n") -and $on.EndsWith("$end`r`n")) 'True'
     Check 'повторное включение ничего не меняет' ((Call Telegram BuildHosts $on $true) -ceq $on) 'True'
     Check 'выключение возвращает hosts как был' ((Call Telegram BuildHosts $on $false) -ceq $hosts) 'True'
     Check 'выключение без блока ничего не меняет' ((Call Telegram BuildHosts $hosts $false) -ceq $hosts) 'True'
@@ -799,9 +813,183 @@ Section 'Не пускать мимо VPN' {
     Check 'точный путь совпадает в маршрутизации и блокировке Windows' (@($byPath.route.rules | Where-Object { $_.process_path -contains $appPath -and $_.outbound -eq 'proxy' }).Count) '1'
 }
 
+Section 'Атомарная замена VPN-ядра' {
+    $base = Join-Path $work 'core-slot'
+    $source = Join-Path $base 'source'
+    New-Item -ItemType Directory -Force -Path $source | Out-Null
+    $old = Join-Path $base 'test-core.exe'
+    $sourceExe = Join-Path $source 'test-core.exe'
+    $versionFile = Join-Path $base 'version.txt'
+    Copy-Item -LiteralPath $Exe -Destination $old
+    $ctor = [Reflection.BindingFlags]'Instance,Public,NonPublic'
+    $slotType = TypeOf VpnCoreSlot
+    $constructor = $slotType.GetConstructor($ctor,$null,[type[]]@([string],[string]),$null)
+    $slot = $constructor.Invoke([object[]]@([string]$old,[string]$versionFile))
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Reflection;
+using System.Threading.Tasks;
+
+public static class CoreInstallRace
+{
+    public static bool SingleDownload(MethodInfo method, object slot, string versionFile)
+    {
+        var finishDownload = new TaskCompletionSource<bool>();
+        int attempts = 0;
+        Func<string, bool> missing = version => version == null;
+        Func<Task> download = async () =>
+        {
+            attempts++;
+            await finishDownload.Task;
+            File.WriteAllText(versionFile, "installed");
+        };
+        var args = new object[] { missing, download };
+        var first = (Task)method.Invoke(slot, args);
+        var second = (Task)method.Invoke(slot, args);
+        bool waited = attempts == 1 && !first.IsCompleted && !second.IsCompleted;
+        finishDownload.SetResult(true);
+        return Task.WhenAll(first, second).Wait(5000) && waited && attempts == 1;
+    }
+}
+'@
+    $installIfNeeded = $slotType.GetMethod('InstallIfNeeded',$ctor)
+    Check 'параллельные запросы ждут одну загрузку ядра' ([CoreInstallRace]::SingleDownload($installIfNeeded,$slot,$versionFile)) $true
+    Set-Content -LiteralPath $versionFile -Value 'old' -Encoding ASCII
+    $publish = $slotType.GetMethod('Publish',$ctor)
+    $current = $slotType.GetProperty('Version',$ctor)
+    $script:stops = 0
+    $stop = [Func[Threading.Tasks.Task]]{ $script:stops++; [Threading.Tasks.Task]::CompletedTask }
+    Set-Content -LiteralPath $sourceExe -Value 'invalid' -Encoding ASCII
+    Throws 'битый образ проверяется до остановки' { $publish.Invoke($slot,[object[]]@([string]$source,'next',$stop,$null)).GetAwaiter().GetResult() } 'Invalid VPN core executable'
+    Check 'рабочее ядро не останавливалось' $script:stops 0
+    Copy-Item -LiteralPath $Exe -Destination $sourceExe -Force
+    $script:starts = 0
+    $start = [Func[Threading.Tasks.Task]]{
+        $script:starts++
+        if ($script:starts -eq 1) { throw 'activation failure' }
+        [Threading.Tasks.Task]::CompletedTask
+    }
+    Throws 'ошибка запуска возвращает предыдущую сборку' { $publish.Invoke($slot,[object[]]@([string]$source,'next',$stop,$start)).GetAwaiter().GetResult() } 'activation failure'
+    Check 'указатель восстановлен' $current.GetValue($slot) 'old'
+    Check 'старое ядро запущено снова' $script:starts 2
+    $publish.Invoke($slot,[object[]]@([string]$source,'next',$null,$null)).GetAwaiter().GetResult() | Out-Null
+    Check 'полная новая сборка опубликована' $current.GetValue($slot) 'next'
+    $reloaded = $constructor.Invoke([object[]]@([string]$old,[string]$versionFile))
+    Check 'новый процесс читает опубликованный указатель' $current.GetValue($reloaded) 'next'
+}
+
+Section 'Восстановление в чистую папку и конфиденциальность' {
+    $folder = Join-Path $work 'clean-restore'
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    $instance = Join-Path $folder 'ZapretLauncher.exe'
+    Copy-Item -LiteralPath $Exe -Destination $instance
+    $copy = [Reflection.Assembly]::LoadFile($instance)
+    $relative = @(Field Consts UserFiles)[0]
+    $content = @{app='ZapretLauncher';config='{}';files=@{}}
+    $content.files[$relative] = 'restore.example.com'
+    $file = Join-Path $folder 'sample.zlbackup'
+    Set-Content -LiteralPath $file -Encoding UTF8 -Value ($content | ConvertTo-Json -Compress)
+    $copy.GetType('ZapretLauncher.SettingsBackup',$true).GetMethod('Restore',$all).Invoke($null,[object[]]@([string]$file))
+    $domainFile = Join-Path (Join-Path $folder 'zapret') $relative
+    Check 'на чистой установке восстановлен список сайтов' ([IO.File]::ReadAllText($domainFile)) 'restore.example.com'
+    $secret = Join-Path $folder 'launcher.json'
+    $acl = Get-Acl -LiteralPath $secret
+    Check 'настройки не наследуют доступ от папки' $acl.AreAccessRulesProtected 'True'
+    $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+    Check 'нет доступа групп Users, Everyone и Authenticated Users' @($rules | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545','S-1-1-0','S-1-5-11' }).Count '0'
+}
+
+Section 'Маршруты в журнале соединений' {
+    Check 'неизвестная цепочка не считается прямой' (Call Vpn ConnectionRoute $null) 'unknown'
+    Check 'цепочка прямого соединения' (Call Vpn ConnectionRoute ([object[]]@('direct'))) 'direct'
+    Check 'цепочка VPN имеет приоритет для туннеля поверх прямого выхода' (Call Vpn ConnectionRoute ([object[]]@('direct','proxy'))) 'proxy'
+    $connectionType = $asm.GetType('ZapretLauncher.Vpn+Connection',$true)
+    $rows = [Array]::CreateInstance($connectionType,2)
+    $one = [Activator]::CreateInstance($connectionType); $one.Route = 'direct'; $rows.SetValue($one,0)
+    $two = [Activator]::CreateInstance($connectionType); $two.Route = 'proxy'; $rows.SetValue($two,1)
+    Check 'один хост с двумя маршрутами помечается смешанным' (Call Launcher GroupConnectionRoute $rows) 'mixed'
+}
+
+Section 'Временный маршрут и недавние ошибки VPN' {
+    $saved = List 'Existing.exe'
+    $trial = 'C:\Program Files\Steam\steamwebhelper.exe'
+    $now = [DateTime]::UtcNow
+    Check 'полный путь временно добавляется к маршрутам' ((Call Launcher EffectiveVpnApps $saved $trial ($now.AddMinutes(5)) $now 'split') -join '|') ('Existing.exe|' + $trial)
+    Check 'путь не записывается в список' ($saved -join '|') 'Existing.exe'
+    Check 'при истечении маршрут возвращается' ((Call Launcher EffectiveVpnApps $saved $trial $now $now 'split') -join '|') 'Existing.exe'
+    Check 'в другом режиме пробный маршрут не применяется' ((Call Launcher EffectiveVpnApps $saved $trial ($now.AddMinutes(5)) $now 'ru') -join '|') 'Existing.exe'
+    Check 'сбой DNS определяется отдельно от тайм-аута' (Call VpnFailureLog Kind 'ERROR dns: exchange failed for store.steampowered.com. IN A: i/o timeout') 'DNS'
+    Check 'определяется тайм-аут' (Call VpnFailureLog Kind 'ERROR dial tcp 192.0.2.7:443: i/o timeout') 'Тайм-аут'
+    Check 'определяется сброс' (Call VpnFailureLog Kind 'ERROR connection to store.steampowered.com:443: connection reset by peer') 'Сброс соединения'
+    Check 'штатная запись игнорируется' ($null -eq (Call VpnFailureLog Kind 'INFO connection to store.steampowered.com:443')) 'True'
+    $sample = '18:30:42 ERROR connection to store.steampowered.com:443: connection reset by peer (vless://secret)'
+    Check 'в журнале видны время и домен без сырого сообщения' (Call VpnFailureLog Format $sample) '18:30:42 · Сброс соединения · store.steampowered.com'
+}
+
+Section 'Профили приложений и маршруты Steam' {
+    $type = TypeOf VpnAppProfile
+    $serverType = TypeOf VpnServer
+    $main = [Activator]::CreateInstance($serverType)
+    $main.Link = 'vless://11111111-1111-1111-1111-111111111111@main.example.org:443?security=tls'
+    $exit = [Activator]::CreateInstance($serverType)
+    $exit.Link = 'vless://22222222-2222-2222-2222-222222222222@dedicated.example.org:443?security=tls#Primary'
+    $id = Call VpnAppProfile ServerId $exit.Link
+    Check 'переименование сервера не сбрасывает закрепление' (Call VpnAppProfile ServerId ($exit.Link.Replace('#Primary', '#Renamed'))) $id
+    Check 'нормализация IPv4-mapped IPv6' (Call VpnAppProfile NormalizeIp '::ffff:203.0.113.5') '203.0.113.5'
+    Check 'некорректный IP отклоняется' (Call VpnAppProfile NormalizeIp 'not-an-ip') ''
+    $pin = [Activator]::CreateInstance($type); $pin.App = 'C:\Apps\Steam\steam.exe'; $pin.Server = $id
+    $direct = [Activator]::CreateInstance($type); $direct.App = 'C:\Apps\Steam\steam.exe'; $direct.Server = 'direct'; $direct.Network = 'home'
+    $missing = [Activator]::CreateInstance($type); $missing.App = 'C:\Apps\Steam\steamwebhelper.exe'; $missing.Server = 'removed'
+    $allProfiles = [Array]::CreateInstance($type, 3)
+    $allProfiles[0] = $pin; $allProfiles[1] = $direct; $allProfiles[2] = $missing
+    $servers = [Array]::CreateInstance($serverType, 1); $servers[0] = $exit
+    $global = Call VpnAppProfile Active $allProfiles 'other'
+    $local = Call VpnAppProfile Active $allProfiles 'home'
+    Check 'закрепление действует в другой сети' $global[0].Server $id
+    Check 'сетевое правило заменяет общее для того же приложения' (($local | Where-Object App -eq $pin.App).Server) 'direct'
+    $method = (TypeOf Vpn).GetMethod('BuildProfileConfig', $all)
+    $argsGlobal = [object[]]@($main, 'split', [string[]]@('store.steampowered.com'), [string[]]@('steam.exe'), $null, $null, 18888, 'test-secret', $null)
+    $argsGlobal[5] = $servers
+    $globalArray = [Array]::CreateInstance($type, $global.Count)
+    $localArray = [Array]::CreateInstance($type, $local.Count)
+    for ($i = 0; $i -lt $global.Count; $i++) { $globalArray[$i] = $global[$i]; $localArray[$i] = $local[$i] }
+    $argsGlobal[4] = $globalArray
+    $config = $method.Invoke($null, $argsGlobal) | ConvertFrom-Json
+    $rules = $config.route.rules
+    Check 'Steam закреплён за своим выходом' (($rules | Where-Object process_path -Contains $pin.App).outbound) 'app-out-0'
+    Check 'отсутствующий выход блокируется' (($rules | Where-Object process_path -Contains $missing.App).action) 'reject'
+    Check 'в режиме «Только выбранное» остальной трафик идёт напрямую' $config.route.final 'direct'
+    Check 'проверка выхода требует авторизации' $config.inbounds[-1].users[0].username 'app-out-0'
+    Check 'проверка привязана к нужному выходу' $rules[0].auth_user[0] 'app-out-0'
+    $unknown = $rules | Where-Object { $_.type -eq 'logical' -and $_.action -eq 'reject' }
+    Check 'защита неизвестного процесса работает только на TUN' ($unknown.rules[0].inbound -join ',') 'tun-in'
+    Check 'неопределённый путь блокируется' ($unknown.rules[1].invert -and $unknown.rules[1].process_path_regex -eq '.+') $true
+    Check 'TUN с закреплением содержит IPv6' (@($config.inbounds[0].address | Where-Object { $_ -like '*:*' }).Count) 1
+    $previousBehavior = (Call Vpn BuildConfig $main 'split' (List 'selected.example.org') (List 'Selected.exe')) | ConvertFrom-Json
+    Check 'без закреплений незнакомые сайты и игры сохраняют прямой маршрут' $previousBehavior.route.final 'direct'
+    Check 'без закреплений не добавляется блокировка неопределённых процессов' (@($previousBehavior.route.rules | Where-Object action -eq 'reject').Count) 0
+    Check 'без закреплений TUN сохраняет предыдущий IPv4-режим' ($previousBehavior.inbounds[0].address -join ',') '172.19.0.1/30'
+    Check 'без закреплений список выбранных сайтов сохраняется' (($previousBehavior.route.rules | Where-Object domain_suffix).domain_suffix -join ',') 'selected.example.org'
+    Check 'разные шлюзы с одним SSID получают разные ключи' ((Call Networks WifiId 'Guest' 'AA') -ne (Call Networks WifiId 'Guest' 'BB')) $true
+    Check 'старый Wi-Fi ключ нельзя применить к новой сети автоматически' ((Call Networks WifiId 'Guest' 'AA') -ne 'wifi:Guest') $true
+    Check 'неизвестный шлюз не создаёт общий профиль' (Call Networks WifiId 'Guest' $null) ''
+    $argsGlobal[4] = $localArray
+    $byNetwork = $method.Invoke($null, $argsGlobal) | ConvertFrom-Json
+    $directRule = $byNetwork.route.rules | Where-Object process_path -Contains $direct.App
+    $domainRule = $byNetwork.route.rules | Where-Object domain_suffix -Contains 'store.steampowered.com'
+    Check 'прямой профиль обрабатывается раньше правила домена' ([Array]::IndexOf($byNetwork.route.rules, $directRule) -lt [Array]::IndexOf($byNetwork.route.rules, $domainRule)) $true
+    Check 'прямой профиль использует прямой выход' $directRule.outbound 'direct'
+    $exit.MissingFromSubscription = $true; $argsGlobal[4] = $globalArray
+    $removed = $method.Invoke($null, $argsGlobal) | ConvertFrom-Json
+    Check 'отмеченный как отсутствующий сервер не используется' (($removed.route.rules | Where-Object process_path -Contains $pin.App).action) 'reject'
+    $assets = Call Vpn SteamAssets '<link href="https://store.fastly.steamstatic.com/a.css?v=1&amp;z=2"><script src="//store.fastly.steamstatic.com/b.js"></script><script src="https://steamstatic.com.example.org/c.js"></script>'
+    Check 'выбираются CSS и JS с CDN Steam' ($assets -join '|') 'https://store.fastly.steamstatic.com/a.css?v=1&z=2|https://store.fastly.steamstatic.com/b.js'
+    Check 'чужой хост исключается' (@(Call Vpn SteamAssets '<script src="https://steamstatic.com.example.org/c.js"></script>').Count) 0
+}
 Section 'Установщик: куда ставить' {
     # только проверки пути — сама установка (права папки, реестр) не вызывается
-    Copy-Item (Join-Path (Split-Path $Exe) 'ZapretLauncherSetup.exe') (Join-Path $work 'ZapretLauncherSetup.exe') -Force
+    Copy-Item -LiteralPath $Setup (Join-Path $work 'ZapretLauncherSetup.exe') -Force
     $inst = [Reflection.Assembly]::LoadFile((Join-Path $work 'ZapretLauncherSetup.exe')).GetType('Installer', $true)
     $bad = { param($d) $inst.GetMethod('IsBadPath').Invoke($null, @([string]$d)) }
     $foreign = { param($d) $inst.GetMethod('IsForeignFolder').Invoke($null, @([string]$d)) }
@@ -810,15 +998,22 @@ Section 'Установщик: куда ставить' {
     Check 'относительный путь — нельзя' (& $bad 'ZapretLauncher') 'True'
     Check 'сетевая папка-корень — нельзя' (& $bad '\\server\share') 'True'
     Check 'обычная папка — можно' (& $bad 'C:\ZapretLauncher') 'False'
-    $tmp = Join-Path $work 'install-target'
-    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Check 'вложенная папка существующей установки отвергается' (& $foreign (Join-Path $work 'nested-target')) 'True'
+    $tmp = Join-Path (Split-Path $work -Parent) ('install-target-'+[Guid]::NewGuid().ToString('N'))
     Check 'папки ещё нет — можно' (& $foreign $tmp) 'False'
     New-Item -ItemType Directory $tmp | Out-Null
     Check 'пустая папка — можно' (& $foreign $tmp) 'False'
     Set-Content (Join-Path $tmp 'photo.jpg') 'x'
     Check 'чужие файлы — нельзя' (& $foreign $tmp) 'True'
     Set-Content (Join-Path $tmp 'ZapretLauncher.exe') 'x'
-    Check 'папка с лаунчером — обновление можно' (& $foreign $tmp) 'False'
+    Check 'повреждённый лаунчер не разрешает перезапись' (& $foreign $tmp) 'True'
+    Copy-Item -LiteralPath $Exe (Join-Path $tmp 'ZapretLauncher.exe') -Force
+    Check 'папка со сборкой того же канала — обновление можно' (& $foreign $tmp) 'False'
+    $match = $inst.GetMethod('MatchesChannel', $all)
+    $testChannel = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $Exe).Path).ProductVersion.EndsWith('-test')
+    Check 'папка установки соответствует каналу' $inst.GetField('DefaultDirectory').GetRawConstantValue() $(if ($testChannel) {'C:\ZapretLauncher-Test'} else {'C:\ZapretLauncher'})
+    Check 'тестовый установщик отвергает стабильную сборку' ($match.Invoke($null,[object[]]@('4.1.1'))) (!$testChannel)
+    Check 'стабильный установщик отвергает тестовую сборку' ($match.Invoke($null,[object[]]@('4.1.2-test'))) $testChannel
 }
 Section 'Надёжность и защита' {
     # список ключей: сервер с неподдерживаемым транспортом пропускается, один такой ключ — понятная ошибка
@@ -1030,6 +1225,16 @@ Section 'Исправления аудита: файлы, импорт и отк
         Check "замена ${scenario}: рабочая версия" ([IO.File]::ReadAllText((Join-Path $current 'version'))) $(if($scenario -eq 'success') {'new'} else {'old'})
         Check "замена ${scenario}: сохранён откат" ([IO.File]::ReadAllText((Join-Path $backup 'version'))) $(if($scenario -eq 'success') {'old'} else {'older'})
     }
+    $recovery = Join-Path $work 'interrupted-zapret'
+    $live = Join-Path $recovery 'zapret'; $old = Join-Path $recovery 'zapret.old'; $held = "$old.previous"
+    foreach ($candidate in $old, $held) {
+        New-Item -ItemType Directory -Force (Join-Path $candidate 'bin') | Out-Null
+        Set-Content (Join-Path $candidate 'service.bat') ('set "LOCAL_VERSION=' + (Split-Path $candidate -Leaf) + '"')
+        New-Item -ItemType File (Join-Path $candidate 'bin\winws.exe') | Out-Null
+    }
+    Call Zapret RecoverInstallation $live $old
+    Check 'после прерывания вернулась предыдущая рабочая папка' (Call Zapret VersionOf $live) 'zapret.old'
+    Check 'предыдущий откат остался доступен' (Call Zapret VersionOf $old) 'zapret.old.previous'
     $clash="proxies:`n  - name: demo`n    type: vmess`n    server: example.com`n    port: 443`n    uuid: 11111111-1111-1111-1111-111111111111`n    tls: true`n    skip-cert-verify: true"
     $outbound=Call Vpn BuildOutbound (Call SubFormats ToLinks $clash)
     Check 'Clash VMess сохраняет явное разрешение своего сертификата' $outbound['tls']['insecure'] 'True'

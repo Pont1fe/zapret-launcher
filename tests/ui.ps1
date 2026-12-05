@@ -221,6 +221,20 @@ try {
     Check 'кнопка импорта раскрывает форму' $w.FindName('VpnImport').IsExpanded 'True'
     $w.FindName('VpnImport').IsExpanded = $false
     $lt.GetField('exiting', $IF).SetValue($l, $true)
+    $w.FindName('VpnTabConn').IsChecked = $true
+    Pump 300
+    Check 'недавние ошибки доступны на вкладке соединений' $w.FindName('BtnVpnFailures').IsVisible 'True'
+    Check 'сравнение маршрутов Steam доступно на вкладке соединений' $w.FindName('BtnSteamRoutes').IsVisible 'True'
+    Check 'профили приложений доступны на вкладке соединений' $w.FindName('BtnVpnAppProfiles').IsVisible 'True'
+    Check 'временный маршрут недоступен, когда лаунчер завершает работу' $w.FindName('BtnVpnTrialApp').IsEnabled 'False'
+    $trialField = $lt.GetField('vpnTrialPath', $IF)
+    $trialField.SetValue($l, 'C:\Steam\steamwebhelper.exe')
+    $lt.GetField('vpnTrialUntil', $IF).SetValue($l, [DateTime]::UtcNow.AddMinutes(5))
+    Call 'RefreshVpnTrial'
+    Check 'при пробном маршруте видны таймер и приложение' ($w.FindName('VpnTrialInfo').Text -like 'steamwebhelper.exe*') 'True'
+    Check 'пробный маршрут можно закончить на этой вкладке' $w.FindName('BtnVpnTrialStop').IsVisible 'True'
+    $trialField.SetValue($l, $null)
+    Call 'RefreshVpnTrial'
     Click 'BtnVpnProtection'
     Check 'кнопка защиты открывает настройки' $w.FindName('VpnTabRoutes').IsChecked 'True'
     Check 'выбор .exe доступен в настройках защиты' $w.FindName('BtnVpnPickApp').IsVisible 'True'
@@ -236,6 +250,9 @@ try {
     Call 'RefreshVpnKillScope'
     Check 'домен и режим всего трафика не расширяют блокировку' $w.FindName('VpnKillScope').Text 'При обрыве остановится трафик выбранных программ.'
     Check 'выбранный .exe виден в отдельном списке' $w.FindName('VpnProtectedApps').Children.Count 1
+    $card = $w.FindName('VpnProtectedApps').Children[0]
+    Check 'пока Windows не применила фильтр, строка показывает статус' $card.Children[2].Children[1].Text 'Защита не применена'
+    Check 'можно уточнить путь из строки программы' $card.Children[1].Content 'Выбрать новый .exe'
     Check 'пресеты видны внутри блока защиты' $w.FindName('VpnProtectPresets').IsVisible 'True'
     $presetPanel = $w.FindName('VpnProtectPresets')
     $ai = $presetPanel.Children[0].Children | Where-Object { $_.Content.Children[0].Text -eq 'ИИ' }
@@ -258,6 +275,15 @@ try {
     Call 'RefreshVpnKillScope'
     Call 'RefreshVpnHealthUi'
     Call 'ResetVpnHealth'
+    $vpnWasRequested = $cfg.VpnOn
+    $vpnWasRunning = $lt.GetField('vpnRunning', $IF).GetValue($l)
+    $cfg.VpnOn = $true
+    $lt.GetField('vpnRunning', $IF).SetValue($l, $false)
+    Check 'сохранённый профиль не считается применённым при выключенном ядре' (Call 'AppProfileSaveStatus') 'Маршрут сохранён, но пока не применён.'
+    $cfg.VpnOn = $false
+    Check 'профиль сохранён до ручного старта' (Call 'AppProfileSaveStatus') 'Маршрут сохранён. Он включится при запуске VPN.'
+    $cfg.VpnOn = $vpnWasRequested
+    $lt.GetField('vpnRunning', $IF).SetValue($l, $vpnWasRunning)
     Check 'VPN без пробы не показывает успех' $w.FindName('VpnHealthText').Text 'Трафик через VPN ещё не проверен'
     $lt.GetField('vpnVerifiedMs',$IF).SetValue($l, 125)
     $lt.GetField('vpnActive',$IF).SetValue($l, (Call 'VpnKey'))
@@ -338,3 +364,4 @@ finally { try { $lt.GetField('tray', $IF).GetValue($l).Visible = $false } catch 
 ""
 if ($script:fails -gt 0) { "FAILED: $script:fails, passed: $script:passed"; exit 1 }
 "OK: $script:passed checks passed"
+exit 0

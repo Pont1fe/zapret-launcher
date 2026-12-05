@@ -116,8 +116,8 @@ namespace ZapretLauncher
         void UpdateTitle()
         {
             string v = Zapret.LocalVersion;
-            Text("TitleText").Text = Consts.Version + (v != null ? "  ·  zapret " + v : "");
-            Text("LauncherVersionText").Text = "Zapret Launcher " + Consts.Version + " — " + T("проверить обновление");
+            Text("TitleText").Text = AppVersion.Display + (v != null ? "  ·  zapret " + v : "");
+            Text("LauncherVersionText").Text = "Zapret Launcher " + AppVersion.Display + " — " + T("проверить обновление");
             Text("LauncherRepoText").Text = T("Обновления лаунчера") + ": github.com/" + cfg.LauncherRepo;
             string prev = SelfUpdate.PreviousLocal();
             Text("LauncherRollbackTitle").Text = prev != null ? T("Вернуть лаунчер версии") + " " + prev : T("Вернуть прошлую версию лаунчера");
@@ -276,7 +276,7 @@ namespace ZapretLauncher
             string tgv = Telegram.ProxyVersion;
             Text("TgSub").Text = T("Desktop — прокси tg-ws-proxy") + (tgv != null ? " v" + tgv : "") + T(", Web — через hosts");
             if (launcherLatest != null && Util.TestNewer(launcherLatest.Version, Consts.Version))
-                Text("LauncherVersionText").Text = "Zapret Launcher " + Consts.Version + " — " + T("доступна") + " " + launcherLatest.Version + ", " + T("обновить");
+                Text("LauncherVersionText").Text = "Zapret Launcher " + AppVersion.Display + " — " + T("доступна") + " " + launcherLatest.Version + ", " + T("обновить");
             UpdateNetStatus();
             UpdateGreeting();
             UpdateFlyout();

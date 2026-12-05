@@ -1,4 +1,4 @@
-// Сеть: проверка сайтов, поиск конфликтов (VPN, другие обходы), определение текущей сети для профилей
+﻿// Сеть: проверка сайтов, поиск конфликтов (VPN, другие обходы), определение текущей сети для профилей
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -246,11 +246,11 @@ namespace ZapretLauncher
             string vpn = ActiveVpn();
             if (vpn != null) list.Add(Make("vpn", "Интернет идёт через VPN (" + vpn + ") — мимо zapret"));
             foreach (Process p in OtherDpiTools()) list.Add(Make("dpi", "Запущен " + p.ProcessName + " — две программы обхода мешают друг другу"));
-            foreach (Process p in Zapret.Winws())
+            foreach (Process p in Zapret.AllWinws())
             {
                 string path = null;
                 try { path = p.MainModule.FileName; } catch { }
-                if (path != null && !path.StartsWith(Paths.Zapret, StringComparison.OrdinalIgnoreCase))
+                if (path != null && !Util.ProcessAt(p, Paths.InZapret(@"bin\winws.exe")))
                     list.Add(Make("dpi", "Запущена другая копия zapret: " + path));
             }
             string driver = ForeignWinDivert();
@@ -265,7 +265,7 @@ namespace ZapretLauncher
         public static async Task Fix()
         {
             List<Process> procs = OtherDpiTools();
-            procs.AddRange(Zapret.Winws());
+            procs.AddRange(Zapret.AllWinws());
             foreach (Process p in procs)
             {
                 Log.Write("Закрываю " + p.ProcessName + " — он мешает обходу");
@@ -293,6 +293,7 @@ namespace ZapretLauncher
     {
         public string Id;
         public string Name;
+        public string LegacyId;
     }
 
     // Текущая сеть — по физическому адаптеру (даже если включён VPN): Wi-Fi — по SSID, проводная — по MAC шлюза
@@ -310,6 +311,12 @@ namespace ZapretLauncher
                 return gw == null ? null : gw.Address;
             }
             catch { return null; }
+        }
+
+        internal static string WifiId(string ssid, string gatewayMac)
+        {
+            return string.IsNullOrEmpty(ssid) || string.IsNullOrEmpty(gatewayMac) ? null :
+                "wifi2:" + gatewayMac.ToUpperInvariant() + ":" + ssid;
         }
 
         public static NetworkId Current()
@@ -336,12 +343,16 @@ namespace ZapretLauncher
             if (best == null) return null;
 
             NetworkId id = new NetworkId();
+            string mac = GatewayMac(gateway);
             if (best.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
             {
                 string ssid = WifiSsid(best.Name);
-                if (ssid != null) { id.Id = "wifi:" + ssid; id.Name = "Wi-Fi «" + ssid + "»"; return id; }
+                id.Id = WifiId(ssid, mac);
+                if (id.Id == null) return null;
+                id.LegacyId = "wifi:" + ssid;
+                id.Name = "Wi-Fi «" + ssid + "»";
+                return id;
             }
-            string mac = GatewayMac(gateway);
             id.Id = "gw:" + (mac ?? best.Id + "/" + gateway);
             id.Name = best.Name + " · шлюз " + gateway;
             return id;

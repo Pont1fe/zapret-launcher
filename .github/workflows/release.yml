@@ -21,6 +21,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      test_vpn:
+        description: Run the live VPN isolation test
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -50,6 +55,21 @@ jobs:
       - name: UI tests
         shell: powershell
         run: powershell -STA -NoProfile -ExecutionPolicy Bypass -File ./tests/ui.ps1; exit $LASTEXITCODE
+
+      - name: Verify live Windows VPN protection
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.test_vpn)
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'sing-box-wfp.zip'
+          Invoke-WebRequest 'https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne '99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df') {
+            throw 'Unexpected sing-box checksum.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $core = Join-Path $env:RUNNER_TEMP 'sing-box-1.14.4-windows-amd64/sing-box.exe'
+          ./tests/wfp-hosted.ps1 -VpnCore $core
 
       - name: Check that the version matches the tag
         id: version

@@ -1,4 +1,4 @@
-// Привязка кнопок и переключателей окна к действиям
+﻿// Привязка кнопок и переключателей окна к действиям
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -165,6 +165,12 @@ namespace ZapretLauncher
             });
             window.Activated += delegate { if (E<FrameworkElement>("PageVpn").Visibility == Visibility.Visible) CheckClipboard(); };
             Click("BtnVpnPickApp", PickVpnApps);
+            Click("BtnVpnTrialApp", StartVpnTrial);
+            Click("BtnVpnTrialSave", () => FinishVpnTrial(true));
+            Click("BtnVpnTrialStop", () => FinishVpnTrial(false));
+            Click("BtnVpnFailures", ShowVpnConnectionFailures);
+            ClickSync("BtnSteamRoutes", ShowSteamRoutes);
+            ClickSync("BtnVpnAppProfiles", ShowVpnAppProfiles);
             Click("BtnVpnListAdd", AddVpnListItem);
             Click("BtnVpnListFile", async () => { string text = ReadListFile(); if (text != null) await AddVpnListItems(text); });
             Click("BtnVpnRoutesImport", ImportRoutes);
