@@ -8,6 +8,7 @@
 This release carries the same console fix as 4.1.3.1 / В этом релизе то же исправление консоли, что и в 4.1.3.1.
 
 - Flowseal 2.0.0 strategies start without a separate console window. If the console is already open from a previous launch, toggle the bypass off and back on once after updating / Стратегии Flowseal 2.0.0 запускаются без отдельного окна консоли. Если окно осталось от предыдущего запуска, после обновления один раз выключите и снова включите обход.
+- Fixed an installer error that misidentified the existing Zapret Launcher folder as a folder with unrelated files / Исправлено ложное предупреждение об «уже имеющихся других файлах» при обновлении в существующую папку Zapret Launcher.
 
 ### 4.1.3 — Flowseal 2.0 support / Поддержка Flowseal 2.0
 

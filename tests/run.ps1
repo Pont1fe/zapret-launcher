@@ -1009,6 +1009,10 @@ Section 'Установщик: куда ставить' {
     Check 'повреждённый лаунчер не разрешает перезапись' (& $foreign $tmp) 'True'
     Copy-Item -LiteralPath $Exe (Join-Path $tmp 'ZapretLauncher.exe') -Force
     Check 'папка со сборкой того же канала — обновление можно' (& $foreign $tmp) 'False'
+    Check 'повторная проверка не объявляет установленный лаунчер чужим' (& $foreign $tmp) 'False'
+    Copy-Item -LiteralPath $Setup (Join-Path $tmp 'ZapretLauncher.exe') -Force
+    Check 'другой управляемый exe с именем лаунчера не подтверждает установку' (& $foreign $tmp) 'True'
+    Copy-Item -LiteralPath $Exe (Join-Path $tmp 'ZapretLauncher.exe') -Force
     $match = $inst.GetMethod('MatchesChannel', $all)
     $testChannel = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $Exe).Path).ProductVersion.EndsWith('-test')
     Check 'установщик сохраняет полный номер версии' ($inst.GetProperty('Version').GetValue($null)) (Field AppVersion Value)

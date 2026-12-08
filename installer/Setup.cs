@@ -96,14 +96,19 @@ static class Installer
         string exe = Path.Combine(dir, ExeName);
         if (!File.Exists(exe))
             return MatchesChannel(null) && File.Exists(Path.Combine(dir, "ZapretLauncher.ps1"));
+        return InstalledManagedVersion(exe) != null;
+    }
+
+    static string InstalledManagedVersion(string exe)
+    {
         try
         {
-            var assembly = Assembly.ReflectionOnlyLoad(File.ReadAllBytes(exe));
-            var info = assembly.GetCustomAttributesData().FirstOrDefault(item =>
-                item.AttributeType == typeof(AssemblyInformationalVersionAttribute));
-            return MatchesChannel(info == null ? null : info.ConstructorArguments[0].Value as string);
+            AssemblyName identity = AssemblyName.GetAssemblyName(exe);
+            if (identity.Name != "ZapretLauncher") return null;
+            string productVersion = FileVersionInfo.GetVersionInfo(exe).ProductVersion;
+            return MatchesChannel(productVersion) ? ShortVersion(identity.Version) : null;
         }
-        catch (Exception) { return false; }
+        catch (Exception) { return null; }
     }
 
     // Куда ставить нельзя: папку закрывают от изменений без прав администратора (владелец и права — на всё внутри),
@@ -140,12 +145,9 @@ static class Installer
     public static string InstalledVersion(string dir)
     {
         string exe = Path.Combine(dir, ExeName);
-        if (File.Exists(exe))
-        {
-            try { return ShortVersion(AssemblyName.GetAssemblyName(exe).Version); } catch { return "?"; }
-        }
+        if (File.Exists(exe)) return InstalledManagedVersion(exe);
         string script = Path.Combine(dir, "ZapretLauncher.ps1");
-        if (!File.Exists(script)) return null;
+        if (!MatchesChannel(null) || !File.Exists(script)) return null;
         Match m = Regex.Match(File.ReadAllText(script), @"\$LauncherVersion\s*=\s*'([^']+)'");
         return m.Success ? m.Groups[1].Value : "1.x";
     }
