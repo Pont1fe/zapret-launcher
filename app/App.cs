@@ -14,8 +14,8 @@ using System.Windows;
 [assembly: AssemblyCompany("Pont1fe")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Pont1fe")]
 [assembly: AssemblyDescription("Запуск и автообновление zapret-discord-youtube")]
-[assembly: AssemblyVersion(ZapretLauncher.AppVersion.Value + ".0")]
-[assembly: AssemblyFileVersion(ZapretLauncher.AppVersion.Value + ".0")]
+[assembly: AssemblyVersion(ZapretLauncher.AppVersion.Value)]
+[assembly: AssemblyFileVersion(ZapretLauncher.AppVersion.Value)]
 [assembly: AssemblyInformationalVersion(ZapretLauncher.AppVersion.Display)]
 
 namespace ZapretLauncher
@@ -23,7 +23,7 @@ namespace ZapretLauncher
     static class AppVersion
     {
         internal static bool IsTest { get { return Display != Value; } }
-        public const string Value = "4.1.3";
+        public const string Value = "4.1.3.1";
 #if TEST_BUILD
         public const string Display = Value + "-test";
 #else

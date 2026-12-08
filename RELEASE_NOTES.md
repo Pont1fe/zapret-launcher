@@ -3,6 +3,10 @@
 
 ![Zapret Launcher](https://raw.githubusercontent.com/Pont1fe/zapret-launcher/main/docs/screenshots/demo-en.gif)
 
+### 4.1.3.1 — Hidden console fix / Запуск без окна консоли
+
+- Flowseal 2.0.0 strategies start without a separate console window. If the console is already open from a previous launch, toggle the bypass off and back on once after updating / Стратегии Flowseal 2.0.0 запускаются без отдельного окна консоли. Если окно осталось от предыдущего запуска, после обновления один раз выключите и снова включите обход.
+
 ### 4.1.3 — Flowseal 2.0 support / Поддержка Flowseal 2.0
 
 - Supports Flowseal 2.0.0 with winws2 and Lua strategies. Flowseal 1.10.4 is still supported / Поддерживаются Flowseal 2.0.0 с winws2 и Lua-стратегиями и Flowseal 1.10.4.

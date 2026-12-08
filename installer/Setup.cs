@@ -70,10 +70,8 @@ static class Installer
         }
     }
 
-    static string ShortVersion(Version v) { return v.Major + "." + v.Minor + "." + v.Build; }
+    static string ShortVersion(Version v) { return v.ToString(v.Revision > 0 ? 4 : 3); }
 
-    // Сборку из ресурса можно загрузить только один раз за запуск (повторная загрузка бросает FileLoadException) — запоминаем версию
-    static string version;
     public static string DisplayVersion
     {
         get
@@ -88,11 +86,7 @@ static class Installer
 
     public static string Version
     {
-        get
-        {
-            if (version == null) version = ShortVersion(Assembly.ReflectionOnlyLoad(Resource(ExeName)).GetName().Version);
-            return version;
-        }
+        get { return ShortVersion(Assembly.GetExecutingAssembly().GetName().Version); }
     }
 
     static RegistryKey Hklm() { return RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64); }

@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Installer
 )
 $ErrorActionPreference = 'Stop'
-if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 4.0.8, got '$Version'" }
+if ($Version -notmatch '^\d+(\.\d+){2,3}$') { throw "Version must look like 4.0.8 or 4.0.8.1, got '$Version'" }
 $root = Split-Path $PSScriptRoot
 $sha = (Get-FileHash -Algorithm SHA256 $Installer).Hash
 $repo = 'Pont1fe/zapret-launcher'

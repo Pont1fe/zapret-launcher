@@ -389,16 +389,32 @@ namespace ZapretLauncher
                 await Util.RunAsync("netsh.exe", "interface tcp set global timestamps=enabled");
             }
 
-            Process.Start(StrategyProcess(bat, engine));
-
             bool started = false;
-            for (int i = 0; i < 30 && !started; i++) { await Task.Delay(100); started = Winws().Length > 0; }
-            if (started) { await Task.Delay(fast ? 600 : 1500); started = Winws().Length > 0; }   // если winws сразу упал — что-то не так
+            ProcessStartInfo launch = StrategyProcess(bat, engine);
+            try
+            {
+                using (Process launcher = Process.Start(launch))
+                {
+                    for (int i = 0; i < 30 && !started; i++) { await Task.Delay(100); started = Winws().Length > 0; }
+                    if (started) { await Task.Delay(fast ? 600 : 1500); started = Winws().Length > 0; }
+                    if (!started && launch.Arguments == HiddenStrategyCommand && !launcher.HasExited) launcher.Kill();
+                }
+            }
+            finally
+            {
+                if (launch.Arguments == HiddenStrategyCommand)
+                    try { File.Delete(Path.Combine(launch.WorkingDirectory, HiddenStrategyName)); }
+                    catch (IOException e) { Log.Write(e.Message); }
+                    catch (UnauthorizedAccessException e) { Log.Write(e.Message); }
+            }
             ResetRunning();
             if (!started)
                 throw new Exception(Path.GetFileName(engine) + ": " + I18n.T("Ядро zapret не запустилось.") + " " +
                     "Чтобы увидеть ошибку, запустите «" + strategy + "» из папки zapret вручную.");
         }
+
+        const string HiddenStrategyName = ".launcher-strategy.cmd";
+        const string HiddenStrategyCommand = "/d /c \"" + HiddenStrategyName + "\"";
 
         internal static ProcessStartInfo StrategyProcess(string bat, string engine)
         {
@@ -410,9 +426,22 @@ namespace ZapretLauncher
                     WorkingDirectory = Path.GetDirectoryName(engine), UseShellExecute = false, CreateNoWindow = true
                 };
 
-            if (!zapret2) Log.Write("Незнакомый формат стратегии — запускаю .bat напрямую");
-            var psi = new ProcessStartInfo("cmd.exe", "/d /c \"\"" + bat + "\"\"") {
-                WorkingDirectory = Path.GetDirectoryName(bat), UseShellExecute = false, CreateNoWindow = true
+            string directory = Path.GetDirectoryName(bat);
+            string command = "/d /c \"\"" + bat + "\"\"";
+            if (zapret2)
+            {
+                string source = File.ReadAllText(bat);
+                // /min создаёт отдельную консоль. /b запускает ядро в скрытой консоли cmd.
+                string hidden = Regex.Replace(source, @"(?im)^([ \t]*start[ \t]+""[^""\r\n]*""[ \t]+)/min(?=[ \t]+""%BIN%winws2\.exe"")", "$1/b");
+                if (hidden != source)
+                {
+                    Util.WriteAtomicText(Path.Combine(directory, HiddenStrategyName), hidden);
+                    command = HiddenStrategyCommand;
+                }
+            }
+            else Log.Write("Незнакомый формат стратегии — запускаю .bat напрямую");
+            var psi = new ProcessStartInfo("cmd.exe", command) {
+                WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true
             };
             psi.EnvironmentVariables["NO_UPDATE_CHECK"] = "1";
             return psi;

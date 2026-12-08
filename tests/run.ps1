@@ -1011,6 +1011,9 @@ Section 'Установщик: куда ставить' {
     Check 'папка со сборкой того же канала — обновление можно' (& $foreign $tmp) 'False'
     $match = $inst.GetMethod('MatchesChannel', $all)
     $testChannel = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $Exe).Path).ProductVersion.EndsWith('-test')
+    Check 'установщик сохраняет полный номер версии' ($inst.GetProperty('Version').GetValue($null)) (Field AppVersion Value)
+    Check 'версия уже установленного exe сохраняет четвёртую цифру' ($inst.GetMethod('InstalledVersion').Invoke($null, [object[]]@([string]$tmp))) (Field AppVersion Value)
+    Check 'файловая версия установщика совпадает с версией лаунчера' ([Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $Setup).Path).FileVersion) ([Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $Exe).Path).FileVersion)
     Check 'папка установки соответствует каналу' $inst.GetField('DefaultDirectory').GetRawConstantValue() $(if ($testChannel) {'C:\ZapretLauncher-Test'} else {'C:\ZapretLauncher'})
     Check 'тестовый установщик отвергает стабильную сборку' ($match.Invoke($null,[object[]]@('4.1.1'))) (!$testChannel)
     Check 'стабильный установщик отвергает тестовую сборку' ($match.Invoke($null,[object[]]@('4.1.2-test'))) $testChannel
@@ -1031,6 +1034,8 @@ Section 'Надёжность и защита' {
     $ok = Join-Path $work 'ok.exe'; Copy-Item $exe $ok
     Call SelfUpdate Verify $ok (Field AppVersion Value) $true
     Check 'самообновление: нужная версия принимается' (Test-Path $ok) 'True'
+    Check 'четырёхкомпонентная версия новее базовой' (Call Util TestNewer '4.1.3.1' '4.1.3') 'True'
+    Check 'после исправления базовая версия считается старой' (Call Util TestNewer '4.1.3' '4.1.3.1') 'False'
 
     # испорченный launcher.json не затирается настройками по умолчанию молча
     $cfgFile = Join-Path $work 'launcher.json'
@@ -1209,10 +1214,47 @@ Section 'Архивы Flowseal 1.x и 2.x' {
             Check 'Flowseal 1 запускает ядро напрямую' $psi.FileName $engine
             Check 'Flowseal 1 передаёт аргументы стратегии' $psi.Arguments '--filter-tcp=443'
         } else {
-            Check 'Flowseal 2 запускает официальный bat' $psi.FileName 'cmd.exe'
-            Check 'Flowseal 2 заключает путь к стратегии в кавычки' $psi.Arguments ('/d /c ""' + $bat + '""')
+            Check 'Flowseal 2 выполняет скрытую копию стратегии' $psi.FileName 'cmd.exe'
+            Check 'Flowseal 2 использует имя копии без пути' $psi.Arguments '/d /c ".launcher-strategy.cmd"'
             Check 'Flowseal 2 работает из папки распакованного архива' $psi.WorkingDirectory $release
             Check 'Flowseal 2 пропускает отдельную проверку обновлений' $psi.EnvironmentVariables['NO_UPDATE_CHECK'] '1'
+            Check 'Flowseal 2 сохраняет оригинальную стратегию' (Get-Content $bat) 'start "zapret" /min "%BIN%winws2.exe" --filter-tcp=443'
+            Check 'Flowseal 2 запускает ядро в существующей консоли' (Get-Content (Join-Path $release '.launcher-strategy.cmd')) 'start "zapret" /b "%BIN%winws2.exe" --filter-tcp=443'
+
+            $probe = Join-Path $work 'ConsoleProbe.exe'
+            Add-Type -OutputAssembly $probe -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+public static class ConsoleProbe
+{
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    public static void Main(string[] args)
+    {
+        File.WriteAllText(Environment.GetEnvironmentVariable("ZL_CONSOLE_PROBE"),
+            IsWindowVisible(GetConsoleWindow()).ToString() + "|" + string.Join(" ", args));
+    }
+}
+'@
+            Copy-Item -LiteralPath $probe -Destination $engine -Force
+            Add-Content (Join-Path $release 'service.bat') 'set "TEST_SERVICE=ready"'
+            Set-Content $bat @'
+@echo off
+set "BIN=%~dp0bin\"
+call "%~dp0service.bat"
+start "zapret" /min "%BIN%winws2.exe" --filter-tcp=443 ^
+    %TEST_SERVICE%
+'@
+            $psi = Call Zapret StrategyProcess $bat $engine
+            $result = Join-Path $work 'console-probe.txt'
+            $psi.EnvironmentVariables['ZL_CONSOLE_PROBE'] = $result
+            $launch = [Diagnostics.Process]::Start($psi)
+            try {
+                if (!$launch.WaitForExit(5000)) { $launch.Kill(); throw 'The test BAT did not exit.' }
+            } finally { $launch.Dispose() }
+            for ($attempt = 0; $attempt -lt 50 -and !(Test-Path -LiteralPath $result); $attempt++) { Start-Sleep -Milliseconds 100 }
+            Check 'дочернее ядро без видимого окна получает переменные service.bat' $(if (Test-Path -LiteralPath $result) { [IO.File]::ReadAllText($result) }) 'False|--filter-tcp=443 ready'
         }
         $current = Join-Path $root 'restored'
         Call Zapret RecoverInstallation $current $release

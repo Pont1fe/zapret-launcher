@@ -412,7 +412,7 @@ namespace ZapretLauncher
             File.Replace(tmp, Paths.Exe, old, false);
         }
 
-        static string ShortVersion(Version v) { return v.Major + "." + v.Minor + "." + Math.Max(0, v.Build); }
+        static string ShortVersion(Version v) { return v.ToString(v.Revision > 0 ? 4 : v.Build >= 0 ? 3 : 2); }
         static string VersionOf(AssemblyName n) { return ShortVersion(n.Version); }
 
         // Версия локальной копии прошлого лаунчера, если она старше текущего; иначе null

@@ -1317,6 +1317,7 @@ namespace ZapretLauncher
                 "Выберите замену.", "Choose a replacement.",
                 "Исправлены защита VPN, обновление ядер и восстановление настроек", "Fixed VPN protection, core updates and settings restoration",
                 "Журнал соединений показывает маршрут и правило", "The connection log shows the route and rule",
+                "Стратегии Flowseal 2.0 запускаются без отдельного окна консоли", "Flowseal 2.0 strategies start without a separate console window",
                 "Поддержка Flowseal 2.0.0 и откат к предыдущему ядру zapret", "Support for Flowseal 2.0.0 and rollback to the previous zapret engine",
                 "Профили приложений закрепляют VPN-сервер и проверяют внешний IP", "App profiles pin a VPN server and check the public IP address",
                 "Проверка Steam сравнивает маршруты и сохраняет выбранный для текущей сети", "Steam checks compare routes and save the selected route for the current network",
