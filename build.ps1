@@ -4,7 +4,7 @@ param([switch]$InstallerOnly, [switch]$TestBuild)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $root = $PSScriptRoot
-$dist = Join-Path $root $(if ($TestBuild) { 'dist\4.1.3.1-test' } else { 'dist' })
+$dist = Join-Path $root $(if ($TestBuild) { 'dist\4.1.4-test' } else { 'dist' })
 $testDefine = @()
 if ($TestBuild) { $testDefine = @('/define:TEST_BUILD') }
 $obj = Join-Path $root 'obj'
@@ -108,8 +108,9 @@ elseif (-not (Test-Path $launcherExe)) { throw "Нет $launcherExe — снач
 # Установщик (внутри — только что собранный лаунчер) получает ту же версию
 $binaryVersion = [Reflection.AssemblyName]::GetAssemblyName($launcherExe).Version.ToString(4)
 $version = $binaryVersion -replace '\.0$', ''
+$fileVersion = (Get-Item $launcherExe).VersionInfo.FileVersion
 $setupVersion = Join-Path $obj 'SetupVersion.cs'
-[IO.File]::WriteAllText($setupVersion, "[assembly: System.Reflection.AssemblyVersion(`"$binaryVersion`")]`n[assembly: System.Reflection.AssemblyFileVersion(`"$binaryVersion`")]`n")
+[IO.File]::WriteAllText($setupVersion, "[assembly: System.Reflection.AssemblyVersion(`"$binaryVersion`")]`n[assembly: System.Reflection.AssemblyFileVersion(`"$fileVersion`")]`n")
 $inst = Join-Path $root 'installer'
 $setupName = if ($TestBuild) { "ZapretLauncherSetup-$version-test.exe" } else { "ZapretLauncherSetup.exe" }
 Invoke-Csc (@(

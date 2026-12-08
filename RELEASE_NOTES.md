@@ -3,7 +3,9 @@
 
 ![Zapret Launcher](https://raw.githubusercontent.com/Pont1fe/zapret-launcher/main/docs/screenshots/demo-en.gif)
 
-### 4.1.3.1 — Hidden console fix / Запуск без окна консоли
+### 4.1.4 — Hidden console fix / Запуск без окна консоли
+
+This release carries the same console fix as 4.1.3.1 / В этом релизе то же исправление консоли, что и в 4.1.3.1.
 
 - Flowseal 2.0.0 strategies start without a separate console window. If the console is already open from a previous launch, toggle the bypass off and back on once after updating / Стратегии Flowseal 2.0.0 запускаются без отдельного окна консоли. Если окно осталось от предыдущего запуска, после обновления один раз выключите и снова включите обход.
 

@@ -23,7 +23,7 @@ namespace ZapretLauncher
     static class AppVersion
     {
         internal static bool IsTest { get { return Display != Value; } }
-        public const string Value = "4.1.3.1";
+        public const string Value = "4.1.4";
 #if TEST_BUILD
         public const string Display = Value + "-test";
 #else
