@@ -8,7 +8,7 @@
                   "The launcher updates itself; scoop update is optional."
               ],
     "url":  "https://github.com/Pont1fe/zapret-launcher/releases/download/v4.1.4/ZapretLauncherSetup.exe#/setup.exe",
-    "hash":  "e4de76b97dcdc9af76ea714ece924db230d32e8195db70845b9a0cb3408038ed",
+    "hash":  "b1a531ac61e7122009215a62660f91f5ef298df8ffa3845df7421397b2b4e9ca",
     "installer":  {
                       "script":  [
                                      "$setup = Start-Process \"$dir\\setup.exe\" -ArgumentList \u0027/S\u0027 -Verb RunAs -Wait -PassThru",

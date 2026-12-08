@@ -20,6 +20,6 @@ AppsAndFeaturesEntries:
 Installers:
   - Architecture: neutral
     InstallerUrl: https://github.com/Pont1fe/zapret-launcher/releases/download/v4.1.4/ZapretLauncherSetup.exe
-    InstallerSha256: E4DE76B97DCDC9AF76EA714ECE924DB230D32E8195DB70845B9A0CB3408038ED
+    InstallerSha256: B1A531AC61E7122009215A62660F91F5EF298DF8FFA3845DF7421397B2B4E9CA
 ManifestType: installer
 ManifestVersion: 1.6.0
