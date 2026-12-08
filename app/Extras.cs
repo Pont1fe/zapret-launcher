@@ -16,7 +16,7 @@ namespace ZapretLauncher
     static class SettingsBackup
     {
         public static readonly string AutoFile = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZapretLauncher", "backup.json");
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Consts.TaskName, "backup.json");
 
         public static void Save(string path)
         {

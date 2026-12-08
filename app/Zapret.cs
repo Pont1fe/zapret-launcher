@@ -40,12 +40,36 @@ namespace ZapretLauncher
 
         public static string LocalVersion { get { return VersionOf(Paths.Zapret); } }
 
-        internal static Process[] AllWinws() { return Process.GetProcessesByName("winws"); }
+        static readonly string[] EngineNames = { "winws2", "winws" };
 
-        public static Process[] Winws()
+        internal static string EnginePath(string dir)
         {
-            return AllWinws().Where(process => Util.ProcessAt(process, Paths.InZapret(@"bin\winws.exe"))).ToArray();
+            return EngineNames.Select(name => Path.Combine(dir, "bin", name + ".exe")).FirstOrDefault(File.Exists);
         }
+
+        internal static bool NeedsLegacyEngine(string launcherVersion, string dir)
+        {
+            Version version;
+            return Path.GetFileName(EnginePath(dir)) == "winws2.exe" &&
+                (!Version.TryParse(launcherVersion, out version) || version < new Version(4, 1, 3));
+        }
+
+        internal static bool HasLegacyBackup
+        {
+            get { return Path.GetFileName(EnginePath(Paths.Backup)) == "winws.exe" && VersionOf(Paths.Backup) != null; }
+        }
+
+        internal static Process[] AllWinws()
+        {
+            return EngineNames.SelectMany(Process.GetProcessesByName).ToArray();
+        }
+
+        internal static bool OwnsWinws(Process process)
+        {
+            return EngineNames.Any(name => Util.ProcessAt(process, Paths.InZapret(Path.Combine("bin", name + ".exe"))));
+        }
+
+        public static Process[] Winws() { return AllWinws().Where(OwnsWinws).ToArray(); }
 
         // Список процессов — дорогой вызов, а Running спрашивают много раз за секунду: ответ живёт 300 мс
         static bool runningCached;
@@ -81,6 +105,26 @@ namespace ZapretLauncher
                 ServiceController s = Service();
                 try { return s != null && s.Status == ServiceControllerStatus.Running; } catch { return false; }
             }
+        }
+
+        internal static Task SetServiceRunning(bool running)
+        {
+            return Task.Run(() =>
+            {
+                using (var service = new ServiceController("zapret"))
+                {
+                    var target = running ? ServiceControllerStatus.Running : ServiceControllerStatus.Stopped;
+                    var pending = running ? ServiceControllerStatus.StartPending : ServiceControllerStatus.StopPending;
+                    var status = service.Status;
+                    if (status == target) return;
+                    if (status != pending)
+                    {
+                        if (running) service.Start();
+                        else service.Stop();
+                    }
+                    service.WaitForStatus(target, TimeSpan.FromSeconds(15));
+                }
+            });
         }
 
         public static List<string> Strategies()
@@ -233,30 +277,37 @@ namespace ZapretLauncher
 
         public static async Task SetIpset(string mode)
         {
-            string file = Paths.InZapret(@"lists\ipset-all.txt");
-            string backup = file + ".backup";
-            string current = IpsetMode(Paths.Zapret);
-            if (current == mode) return;
-            if (current == "loaded") File.Copy(file, backup, true);   // настоящий список храним в .backup
-            if (mode == "any") File.WriteAllText(file, "");
-            else if (mode == "none") Util.WriteLines(file, new[] { Consts.IpsetPlaceholder });
-            else if (mode == "loaded")
-            {
-                if (File.Exists(backup)) File.Copy(backup, file, true);
-                else { Util.WriteLines(file, new[] { Consts.IpsetPlaceholder }); await UpdateIpsetList(); }
-            }
+            await SetIpsetIn(Paths.Zapret, mode, FetchIpset);
             Log.Write("IPSet: " + mode);
         }
 
-        public static async Task UpdateIpsetList()
+        internal static async Task SetIpsetIn(string dir, string mode, Func<Task<string>> fetch)
+        {
+            string file = Path.Combine(dir, @"lists\ipset-all.txt");
+            string backup = file + ".backup";
+            string current = IpsetMode(dir);
+            if (current == mode) return;
+            if (current == "loaded") File.Copy(file, backup, true);   // настоящий список храним в .backup
+            if (mode == "any") Util.WriteAtomicText(file, "");
+            else if (mode == "none") Util.WriteAtomicText(file, Consts.IpsetPlaceholder + Environment.NewLine);
+            else if (mode == "loaded")
+                Util.WriteAtomicText(file, File.Exists(backup) ? File.ReadAllText(backup) : await fetch());
+        }
+
+        static async Task<string> FetchIpset()
         {
             string content = await Util.GetString(Consts.IpsetUrl + "?t=" + DateTime.Now.Ticks, 20);
             string[] lines = content.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
             if (lines.Length < 10) throw new Exception("Скачанный список IPSet подозрительно короткий — не применяю");
+            return string.Join(Environment.NewLine, lines) + Environment.NewLine;
+        }
+
+        public static async Task UpdateIpsetList()
+        {
+            string content = await FetchIpset();
             string file = Paths.InZapret(@"lists\ipset-all.txt");
-            // в режимах none/any обновляем сохранённую копию, чтобы не сбить режим
-            Util.WriteLines(IpsetMode(Paths.Zapret) == "loaded" ? file : file + ".backup", lines);
-            Log.Write("Список IPSet обновлён (" + lines.Length + " записей)");
+            Util.WriteAtomicText(IpsetMode(Paths.Zapret) == "loaded" ? file : file + ".backup", content);
+            Log.Write("Список IPSet обновлён");
         }
 
         // ---------- Аргументы стратегии ----------
@@ -323,6 +374,8 @@ namespace ZapretLauncher
             if (!SafeStrategyName(strategy) || !Strategies().Contains(strategy, StringComparer.OrdinalIgnoreCase)) throw new Exception("Недопустимая стратегия");
             string bat = Paths.InZapret(strategy);
             if (!File.Exists(bat)) throw new Exception("Стратегия не найдена: " + strategy);
+            string engine = EnginePath(Paths.Zapret);
+            if (engine == null) throw new FileNotFoundException("Не найден исполняемый файл ядра zapret.");
             await Stop(false);
             if (!fast)
             {
@@ -336,36 +389,54 @@ namespace ZapretLauncher
                 await Util.RunAsync("netsh.exe", "interface tcp set global timestamps=enabled");
             }
 
-            string args = StrategyArgs(bat);
-            if (args != null)
-            {
-                ProcessStartInfo psi = new ProcessStartInfo(Paths.InZapret(@"bin\winws.exe"), args);
-                psi.WorkingDirectory = Paths.InZapret("bin");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                Process.Start(psi);
-            }
-            else
-            {
-                Log.Write("Незнакомый формат стратегии — запускаю .bat напрямую");
-                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"\"" + bat + "\"\"");
-                psi.WorkingDirectory = Paths.Zapret;
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.EnvironmentVariables["NO_UPDATE_CHECK"] = "1";
-                Process.Start(psi);
-            }
+            Process.Start(StrategyProcess(bat, engine));
 
             bool started = false;
             for (int i = 0; i < 30 && !started; i++) { await Task.Delay(100); started = Winws().Length > 0; }
             if (started) { await Task.Delay(fast ? 600 : 1500); started = Winws().Length > 0; }   // если winws сразу упал — что-то не так
             ResetRunning();
             if (!started)
-                throw new Exception("winws.exe не запустился. Возможно, его удалил антивирус — добавьте папку лаунчера в исключения. " +
+                throw new Exception(Path.GetFileName(engine) + ": " + I18n.T("Ядро zapret не запустилось.") + " " +
                     "Чтобы увидеть ошибку, запустите «" + strategy + "» из папки zapret вручную.");
         }
 
+        internal static ProcessStartInfo StrategyProcess(string bat, string engine)
+        {
+            // Сценарии zapret2 разворачивают настройки Lua и YouTube WS через service.bat.
+            bool zapret2 = Path.GetFileNameWithoutExtension(engine) == "winws2";
+            string args = zapret2 ? null : StrategyArgs(bat);
+            if (args != null)
+                return new ProcessStartInfo(engine, args) {
+                    WorkingDirectory = Path.GetDirectoryName(engine), UseShellExecute = false, CreateNoWindow = true
+                };
+
+            if (!zapret2) Log.Write("Незнакомый формат стратегии — запускаю .bat напрямую");
+            var psi = new ProcessStartInfo("cmd.exe", "/d /c \"\"" + bat + "\"\"") {
+                WorkingDirectory = Path.GetDirectoryName(bat), UseShellExecute = false, CreateNoWindow = true
+            };
+            psi.EnvironmentVariables["NO_UPDATE_CHECK"] = "1";
+            return psi;
+        }
+
         // ---------- Установка, обновление, откат ----------
+        internal static string DistributionDirectory(string extracted)
+        {
+            foreach (string service in Directory.GetFiles(extracted, "service.bat", SearchOption.AllDirectories))
+            {
+                string dir = Path.GetDirectoryName(service);
+                string engine = EnginePath(dir);
+                if (engine == null || !File.Exists(Path.Combine(dir, "general.bat")) || VersionOf(dir) == null)
+                    continue;
+                if (!new[] { "WinDivert.dll", "WinDivert64.sys", "cygwin1.dll" }.All(name => File.Exists(Path.Combine(dir, "bin", name))))
+                    continue;
+                if (Path.GetFileNameWithoutExtension(engine) == "winws2" &&
+                    !new[] { "blobs.lua", "zapret-lib.lua", "zapret-antidpi.lua", "wssize-compensate.lua", "wssize-retry.lua" }.All(name => File.Exists(Path.Combine(dir, "lua", name))))
+                    continue;
+                return dir;
+            }
+            return null;
+        }
+
         public static async Task Install(Release release, Config cfg, Func<string, Task> startBypass, System.Threading.CancellationToken cancellation = default(System.Threading.CancellationToken))
         {
             RecoverInstallation(Paths.Zapret, Paths.Backup);
@@ -377,17 +448,27 @@ namespace ZapretLauncher
             string extracted = Path.Combine(Paths.Temp, "x");
             await Task.Run(() => ZipFile.ExtractToDirectory(zip, extracted));
 
-            string svcBat = Directory.GetFiles(extracted, "service.bat", SearchOption.AllDirectories).FirstOrDefault();
-            if (svcBat == null || !File.Exists(Path.Combine(Path.GetDirectoryName(svcBat), @"bin\winws.exe")))
-                throw new Exception("Неожиданная структура архива — обновление отменено");
-            string newDir = Path.GetDirectoryName(svcBat);
+            string newDir = DistributionDirectory(extracted);
+            if (newDir == null) throw new Exception("Неожиданная структура архива — обновление отменено");
             cancellation.ThrowIfCancellationRequested();
+            await InstallPrepared(newDir, release.Version, cfg, startBypass);
+            try { Directory.Delete(Paths.Temp, true); } catch { }
+        }
 
+        internal static async Task InstallPrepared(string newDir, string version, Config cfg, Func<string, Task> startBypass)
+        {
+            CheckServiceEngineChange(newDir);
+
+            string previousStrategy = cfg.Strategy;
             bool wasRunning = Running;
             bool serviceWasRunning = ServiceRunning;
             string ipset = IpsetMode(Paths.Zapret);
-            if (Directory.Exists(Paths.Zapret)) CopyUserFiles(Paths.Zapret, newDir);
-            if (serviceWasRunning) await Util.RunAsync("sc.exe", "stop zapret");
+            if (Directory.Exists(Paths.Zapret))
+            {
+                CopyUserFiles(Paths.Zapret, newDir);
+                SaveStrategy(Paths.Zapret, previousStrategy);
+            }
+            if (serviceWasRunning) await SetServiceRunning(false);
             await Stop(true);
             Exception installError = null;
             try
@@ -398,13 +479,13 @@ namespace ZapretLauncher
                     try
                     {
                         if (ipset == "any" || ipset == "none") await SetIpset(ipset);
-                        if (serviceWasRunning) await Util.RunAsync("sc.exe", "start zapret");
+                        if (serviceWasRunning) await SetServiceRunning(true);
                         else if (wasRunning) await startBypass(cfg.Strategy);
                     }
                     catch (Exception e) { activationError = e; }
                     if (activationError != null)
                     {
-                        if (serviceWasRunning) await Util.RunAsync("sc.exe", "stop zapret");
+                        if (serviceWasRunning) await SetServiceRunning(false);
                         await Stop(true);
                         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(activationError).Throw();
                     }
@@ -413,24 +494,58 @@ namespace ZapretLauncher
             catch (Exception e) { installError = e; }
             if (installError != null)
             {
-                if (serviceWasRunning) await Util.RunAsync("sc.exe", "start zapret");
+                if (cfg.Strategy != previousStrategy) { cfg.Strategy = previousStrategy; cfg.Save(); }
+                if (serviceWasRunning) await SetServiceRunning(true);
                 else if (wasRunning) await startBypass(cfg.Strategy);
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(installError).Throw();
             }
-            try { Directory.Delete(Paths.Temp, true); } catch { }
-
             cfg.SkipVersion = "";
             cfg.Save();
-            Log.Write("Установлена версия zapret " + release.Version);
+            Log.Write("Установлена версия zapret " + version);
+        }
+
+        static void CheckServiceEngineChange(string next)
+        {
+            string currentEngine = Path.GetFileName(EnginePath(Paths.Zapret));
+            if (currentEngine != Path.GetFileName(EnginePath(next)) && Service() != null)
+                throw new InvalidOperationException(I18n.T("Для смены ядра zapret сначала удалите службу zapret через service.bat."));
+        }
+
+        const string InstallPending = ".launcher-install-pending";
+        const string RollbackPending = ".launcher-rollback-pending";
+        const string SavedStrategy = ".launcher-strategy.txt";
+
+        static void SaveStrategy(string dir, string strategy)
+        {
+            if (SafeStrategyName(strategy)) Util.WriteAtomicText(Path.Combine(dir, SavedStrategy), strategy);
         }
 
         internal static void RecoverInstallation(string current, string backup)
         {
+            string failed = current + ".unverified";
+            if (File.Exists(Path.Combine(current, InstallPending)))
+            {
+                if (Directory.Exists(failed)) Directory.Delete(failed, true);
+                Directory.Move(current, failed);
+            }
+            string swap = current + ".swap";
+            if (Directory.Exists(swap))
+            {
+                if (VersionOf(swap) == null || EnginePath(swap) == null)
+                    throw new IOException("Повреждена папка незавершённого отката zapret: " + swap);
+                if (Directory.Exists(current) && Directory.Exists(backup))
+                    throw new IOException("Найдены три папки незавершённого отката zapret: " + swap);
+                if (Directory.Exists(current) && File.Exists(Path.Combine(swap, RollbackPending)))
+                    Directory.Move(current, backup);
+                if (!Directory.Exists(current)) Directory.Move(swap, current);
+                else Directory.Move(swap, backup);
+                File.Delete(Path.Combine(current, RollbackPending));
+            }
             string held = backup + ".previous";
             if (!Directory.Exists(current))
             {
-                string recovery = VersionOf(backup) != null && File.Exists(Path.Combine(backup, @"bin\winws.exe")) ? backup : held;
-                if (VersionOf(recovery) != null && File.Exists(Path.Combine(recovery, @"bin\winws.exe")))
+                string recovery = VersionOf(backup) != null && EnginePath(backup) != null ? backup : held;
+                if (VersionOf(recovery) != null && EnginePath(recovery) != null)
                 {
                     Directory.Move(recovery, current);
                     Log.Write("Рабочая папка zapret восстановлена после прерванного обновления");
@@ -438,6 +553,9 @@ namespace ZapretLauncher
             }
             if (Directory.Exists(current) && !Directory.Exists(backup) && Directory.Exists(held))
                 Directory.Move(held, backup);
+            if (Directory.Exists(failed))
+                try { Directory.Delete(failed, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            versionCache.Clear();
         }
 
         public static async Task InstallDirectory(string staging, string current, string backup, Func<Task> activate)
@@ -454,15 +572,19 @@ namespace ZapretLauncher
             {
                 if (Directory.Exists(backup)) { Directory.Move(backup, held); saved = true; }
                 if (Directory.Exists(current)) { Directory.Move(current, backup); moved = true; }
+                Util.WriteAtomicText(Path.Combine(staging, InstallPending), "");
                 Directory.Move(staging, current);
                 installed = true;
+                versionCache.Clear();
                 await activate();
+                File.Delete(Path.Combine(current, InstallPending));
             }
             catch
             {
                 if (installed) Directory.Move(current, staging);
                 if (moved) Directory.Move(backup, current);
                 if (saved) Directory.Move(held, backup);
+                versionCache.Clear();
                 throw;
             }
             if (saved) { try { Directory.Delete(held, true); } catch (Exception e) { Log.Write("Не удалось убрать старую копию: " + e.Message); } }
@@ -480,25 +602,59 @@ namespace ZapretLauncher
         // Меняет местами zapret и zapret.old; новую версию автообновление после этого пропускает
         public static async Task Rollback(Config cfg, Func<string, Task> startBypass)
         {
+            RecoverInstallation(Paths.Zapret, Paths.Backup);
             string old = VersionOf(Paths.Backup);
-            if (old == null) throw new Exception("Нет сохранённой прошлой версии zapret");
+            if (old == null || EnginePath(Paths.Backup) == null) throw new Exception("Нет сохранённой прошлой версии zapret");
+            CheckServiceEngineChange(Paths.Backup);
             string current = LocalVersion;
             bool wasRunning = Running;
+            bool serviceWasRunning = ServiceRunning;
             string ipset = IpsetMode(Paths.Zapret);
-            await Stop(true);
-
+            string previousStrategy = cfg.Strategy;
+            string previousSkip = cfg.SkipVersion;
+            string saved = Path.Combine(Paths.Backup, SavedStrategy);
+            string restoredStrategy = File.Exists(saved) ? File.ReadAllText(saved) : null;
+            SaveStrategy(Paths.Zapret, previousStrategy);
             CopyUserFiles(Paths.Zapret, Paths.Backup);
+            if (serviceWasRunning) await SetServiceRunning(false);
+            await Stop(true);
             string swap = Paths.Zapret + ".swap";
-            Directory.Move(Paths.Zapret, swap);
-            try { Directory.Move(Paths.Backup, Paths.Zapret); }
-            catch (Exception e) { Directory.Move(swap, Paths.Zapret); throw new Exception("Не удалось откатить: " + e.Message); }
+            Exception rollbackError = null;
+            try
+            {
+                Directory.Move(Paths.Zapret, swap);
+                Util.WriteAtomicText(Path.Combine(swap, RollbackPending), "");
+                Directory.Move(Paths.Backup, Paths.Zapret);
+                versionCache.Clear();
+                if (SafeStrategyName(restoredStrategy) && File.Exists(Paths.InZapret(restoredStrategy)))
+                    cfg.Strategy = restoredStrategy;
+                cfg.SkipVersion = current;
+                if (ipset != null) await SetIpset(ipset);
+                if (serviceWasRunning) await SetServiceRunning(true);
+                else if (wasRunning) await startBypass(cfg.Strategy);
+                cfg.Save();
+                File.Delete(Path.Combine(swap, RollbackPending));
+            }
+            catch (Exception e) { rollbackError = e; }
+            if (rollbackError != null)
+            {
+                cfg.Strategy = previousStrategy;
+                cfg.SkipVersion = previousSkip;
+                try
+                {
+                    if (serviceWasRunning) await SetServiceRunning(false);
+                    await Stop(true);
+                    RecoverInstallation(Paths.Zapret, Paths.Backup);
+                    versionCache.Clear();
+                    if (serviceWasRunning) await SetServiceRunning(true);
+                    else if (wasRunning) await startBypass(cfg.Strategy);
+                    cfg.Save();
+                }
+                catch (Exception recoveryError) { throw new AggregateException(rollbackError, recoveryError); }
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rollbackError).Throw();
+            }
             Directory.Move(swap, Paths.Backup);
-            if (ipset != null) await SetIpset(ipset);
-
-            cfg.SkipVersion = current;
-            cfg.Save();
             Log.Write("zapret откатан на версию " + old + " (автообновление пропустит " + current + ")");
-            if (wasRunning) await startBypass(cfg.Strategy);
         }
     }
 }

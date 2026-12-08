@@ -3,6 +3,14 @@
 
 ![Zapret Launcher](https://raw.githubusercontent.com/Pont1fe/zapret-launcher/main/docs/screenshots/demo-en.gif)
 
+### 4.1.3 — Flowseal 2.0 support / Поддержка Flowseal 2.0
+
+- Supports Flowseal 2.0.0 with winws2 and Lua strategies. Flowseal 1.10.4 is still supported / Поддерживаются Flowseal 2.0.0 с winws2 и Lua-стратегиями и Flowseal 1.10.4.
+- Rolling back to a launcher older than 4.1.3 with winws2 installed requires a previous winws backup / Для отката лаунчера до версии ниже 4.1.3 при установленном winws2 нужна резервная копия ядра winws.
+- Interrupted kernel rollbacks recover on startup. Stable and test builds have separate automatic backups / Прерванный откат ядра восстанавливается при запуске. У основной и тестовой версий отдельные автокопии.
+- Launcher rollback verifies the download before stopping the VPN. Removing the last VPN server requires turning off app protection first or explicitly disconnecting the VPN / Откат лаунчера проверяет скачанный файл до отключения VPN. Перед удалением последнего сервера нужно снять защиту приложений или явно отключить VPN.
+- Interrupted engine updates restore the previous engine. IPSet applies on the first successful download, and Scoop reports installer failures / После прерванного обновления восстанавливается предыдущее ядро. IPSet применяется после первой успешной загрузки, а Scoop сообщает об ошибках установщика.
+
 ### 4.1.2 — App routes and Steam / Маршруты приложений и Steam
 
 - VPN connects even when the saved protection list contains outdated executable paths. The launcher flags missing files so you can select the current paths / VPN запускается, даже если в списке защиты есть устаревшие пути. Лаунчер отмечает отсутствующие файлы и предлагает указать актуальные пути к программам.

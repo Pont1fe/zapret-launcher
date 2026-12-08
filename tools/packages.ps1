@@ -29,7 +29,7 @@ $scoop = [ordered]@{
     notes       = @('Installed to C:\ZapretLauncher by its own installer (needs administrator rights).', 'The launcher updates itself; scoop update is optional.')
     url         = "$url#/setup.exe"
     hash        = $sha.ToLower()
-    installer   = [ordered]@{ script = @('Start-Process "$dir\setup.exe" -ArgumentList ''/S'' -Verb RunAs -Wait') }
+    installer   = [ordered]@{ script = @('$setup = Start-Process "$dir\setup.exe" -ArgumentList ''/S'' -Verb RunAs -Wait -PassThru', 'if ($setup.ExitCode -ne 0) { throw "Zapret Launcher setup failed with exit code $($setup.ExitCode)." }') }
     uninstaller = [ordered]@{ script = @(
         'if ($cmd -ne ''uninstall'') { return }',
         '$loc = (Get-ItemProperty ''HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ZapretLauncher'' -ErrorAction SilentlyContinue).InstallLocation',

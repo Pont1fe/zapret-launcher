@@ -68,7 +68,7 @@ namespace ZapretLauncher
         }.Select(h => "149.154.167.220 " + h).ToArray();
         // Файлы, которые пользователь мог изменить: переносятся при обновлении и откате zapret
         public static readonly string[] UserFiles = {
-            @"lists\list-general-user.txt", @"lists\list-exclude-user.txt", @"lists\ipset-exclude-user.txt", @"utils\game_filter.enabled"
+            @"lists\list-general-user.txt", @"lists\list-exclude-user.txt", @"lists\ipset-exclude-user.txt", @"utils\game_filter.enabled", @"utils\youtube_ws.enabled"
         };
     }
 

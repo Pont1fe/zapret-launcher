@@ -890,9 +890,9 @@ namespace ZapretLauncher
         {
             VpnServer selected = CurrentServer;
             if (cfg.VpnOn && !cfg.VpnServers.Any(item => feed == null ? item != server : item.SubscriptionId != feed.Id) &&
-                ProtectedVpnPaths(false, ActiveAppProfiles()).Length > 0)
+                ProtectedVpnPaths(cfg.VpnKillSwitch, ActiveAppProfiles()).Length > 0)
             {
-                Ask("Перед удалением последнего сервера отключите VPN или удалите закреплённые профили приложений.");
+                Ask("Перед удалением последнего сервера отключите VPN или снимите защиту приложений.");
                 return;
             }
             if (feed == null) cfg.VpnServers.Remove(server);

@@ -4,7 +4,7 @@ param([switch]$InstallerOnly, [switch]$TestBuild)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $root = $PSScriptRoot
-$dist = Join-Path $root $(if ($TestBuild) { 'dist\4.1.2-test' } else { 'dist' })
+$dist = Join-Path $root $(if ($TestBuild) { 'dist\4.1.3-test' } else { 'dist' })
 $testDefine = @()
 if ($TestBuild) { $testDefine = @('/define:TEST_BUILD') }
 $obj = Join-Path $root 'obj'

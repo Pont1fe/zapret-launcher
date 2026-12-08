@@ -93,6 +93,10 @@ namespace ZapretLauncher
                     "Меню на значке в панели задач работает, даже если лаунчер запущен от другой учётной записи",
                     "В журнале видно, сколько серверов подписки пропущено и почему",
                 } },
+            { "4.1.3", new[]
+                {
+                    "Поддержка Flowseal 2.0.0 и откат к предыдущему ядру zapret",
+                } },
             { "4.1.2", new[]
                 {
                     "Профили приложений закрепляют VPN-сервер и проверяют внешний IP",
@@ -147,22 +151,59 @@ namespace ZapretLauncher
                 if (remote == null) { Ask("Не нашёл версию лаунчера старше текущей ни локально, ни на GitHub."); return; }
                 target = remote.Version;
             }
+            bool switchEngine = Zapret.NeedsLegacyEngine(target, Paths.Zapret);
+            if (switchEngine && !Zapret.HasLegacyBackup)
+            {
+                Ask("Для отката лаунчера нужна резервная копия zapret с ядром winws.exe.");
+                return;
+            }
             if (Ask(T("Вернуть лаунчер версии") + " " + target + " " + T("вместо") + " " + Consts.Version + "?\n\n" +
                     T("Перед этим настройки сохранятся в резервную копию: старая версия может не знать новых настроек.") + "\n" +
                     T("Автообновление выключится, иначе лаунчер сам обновится обратно. Включите его, когда захотите.") + "\n" +
-                    T("Обход продолжит работать, VPN выключится."),
+                    T(switchEngine ? "Сначала будет восстановлено предыдущее ядро zapret. VPN выключится." : "Обход продолжит работать, VPN выключится."),
                     MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
             bool done = false;
             await RunBusy(async () =>
             {
                 string backup = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(SettingsBackup.AutoFile), "before-rollback-" + Consts.Version + ".zlbackup");
-                cfg.AutoUpdate = false;
-                cfg.VpnOn = false;
+                string preparedVersion = await SelfUpdate.PrepareRollback(remote);
                 cfg.Save();
                 SettingsBackup.Save(backup);
-                await Task.Run(() => VpnFirewall.Clear());
-                await Vpn.Stop();   // старые версии не умеют управлять встроенным VPN
-                await SelfUpdate.Rollback(remote);
+                if (Zapret.NeedsLegacyEngine(preparedVersion, Paths.Zapret))
+                {
+                    if (!Zapret.HasLegacyBackup) throw new InvalidOperationException(T("Для отката лаунчера нужна резервная копия zapret с ядром winws.exe."));
+                    await Zapret.Rollback(cfg, s => StartBypass(true));
+                }
+
+                bool vpnWasOn = cfg.VpnOn;
+                bool autoUpdate = cfg.AutoUpdate;
+                bool vpnStopAttempted = false;
+                Exception rollbackError = null;
+                try
+                {
+                    if (vpnWasOn && VpnFirewall.Enabled) ApplyVpnFirewall(cfg.VpnKillSwitch);
+                    vpnStopAttempted = true;
+                    await Vpn.Stop();
+                    cfg.AutoUpdate = false;
+                    cfg.VpnOn = false;
+                    cfg.Save();
+                    SelfUpdate.CommitRollback(preparedVersion);
+                }
+                catch (Exception e) { rollbackError = e; }
+                if (rollbackError != null)
+                {
+                    cfg.AutoUpdate = autoUpdate;
+                    cfg.VpnOn = vpnWasOn;
+                    if (vpnStopAttempted && vpnWasOn)
+                    {
+                        try { await StartVpnOrLock(); }
+                        catch (Exception recoveryError) { throw new AggregateException(rollbackError, recoveryError); }
+                    }
+                    cfg.Save();
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rollbackError).Throw();
+                }
+                try { await Task.Run(() => VpnFirewall.Clear()); }
+                catch (Exception e) { Log.Write("VPN: " + e.Message); }
                 Log.Write("Перед откатом настройки сохранены в " + backup);
                 done = true;
             }, "Откат…");
@@ -231,7 +272,7 @@ namespace ZapretLauncher
         async Task InstallZapret(System.Threading.CancellationToken cancellation)
         {
             if (latest == null) latest = await Util.LatestRelease(Consts.ZapretRepo, n => n.EndsWith(".zip"), cancellation);
-            await Zapret.Install(latest, cfg, s => StartBypass(false), cancellation);
+            await Zapret.Install(latest, cfg, s => StartBypass(true), cancellation);
             UpdateStrategyList();
             UpdateTitle();
         }
@@ -257,7 +298,7 @@ namespace ZapretLauncher
                     Log.Write("Доступна новая версия zapret: " + latest.Version + " (установлена: " + local + ")");
                     // запоминаем, сколько сайтов открывалось до обновления, — после него сравним
                     okBeforeUpdate = Zapret.Running && siteResults != null ? siteResults.Count(r => r.Ok) : (int?)null;
-                    await Zapret.Install(latest, cfg, s => StartBypass(false));
+                    await Zapret.Install(latest, cfg, s => StartBypass(true));
                     UpdateStrategyList();
                     UpdateTitle();
                     Notify("zapret обновлён до версии " + latest.Version);

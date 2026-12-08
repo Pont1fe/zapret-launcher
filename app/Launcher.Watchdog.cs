@@ -191,7 +191,7 @@ namespace ZapretLauncher
         {
             if (ask && Dialog.Show(window, T("Вернуть zapret") + " " + Zapret.VersionOf(Paths.Backup) + " " + T("вместо") + " " + Zapret.LocalVersion + "?\n" + T("Ваши списки и фильтры сохранятся."),
                 "Zapret Launcher", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-            await RunBusy(async () => { await Zapret.Rollback(cfg, s => StartBypass(false)); UpdateStrategyList(); UpdateTitle(); }, "Откат…");
+            await RunBusy(async () => { await Zapret.Rollback(cfg, s => StartBypass(true)); UpdateStrategyList(); UpdateTitle(); }, "Откат…");
         }
 
         // ---------- Подбор стратегии ----------

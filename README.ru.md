@@ -99,6 +99,12 @@ powershell -STA -ExecutionPolicy Bypass -File tests\ui.ps1
 powershell -File tests\wfp-tunnel.ps1 -DedicatedVm -VpnCore C:\Test\sing-box.exe -PeerAddress 192.168.56.1 -PeerPort 9090
 ```
 
+Для проверки запуска, перезапуска и отката Flowseal на отдельной Windows-VM запустите от администратора с официальными ZIP-архивами и доступным тестовым HTTPS-адресом:
+
+```powershell
+powershell -File tests\flowseal-live.ps1 -DedicatedVm -LegacyZip C:\Test\flowseal-1.10.4.zip -NewZip C:\Test\flowseal-2.0.0.zip -ProbeUrl https://example.com/
+```
+
 Релизы собирает GitHub Actions: поменяйте `AppVersion` в `app/App.cs`, обновите `RELEASE_NOTES.md` и отправьте тег `vX.Y.Z`. Если тесты не прошли, релиз не публикуется.
 
 - `app/` — лаунчер (WPF): `Launcher.cs` — главное окно, остальное в `Launcher.*.cs` по разделам (`Bypass`, `Watchdog`, `Vpn`, `VpnRoutes`, `Lists`, `Network`, `Updates`, `Pages` и другие), `Watchdog.cs` — когда сторож ждёт, перезапускает и подбирает стратегию, `Zapret.cs` — работа с zapret, `Vpn.cs` — VPN (sing-box и Xray), `AmneziaWG.cs` — серверы AmneziaWG, `Telegram.cs`, `Network.cs` — проверки сайтов и сети, `Toast.cs` — уведомления, `I18n.cs` — перевод, `Shell.cs` — значки, ярлыки, самообновление, `ui.xaml` — интерфейс.

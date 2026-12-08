@@ -451,7 +451,7 @@ namespace ZapretLauncher
         }
 
         // Откат: локальная копия (version == PreviousLocal()) или скачанный релиз; после — перезапуск лаунчера
-        public static async Task Rollback(Release remote)
+        internal static async Task<string> PrepareRollback(Release remote)
         {
             string tmp = Paths.Exe + ".new";
             string version;
@@ -467,8 +467,13 @@ namespace ZapretLauncher
                 await Util.Download(remote, tmp);
             }
             Verify(tmp, version, true);
-            try { File.Copy(Paths.Exe, PrevFile, true); } catch { }   // откат можно отменить: текущая версия станет «прошлой»
-            Replace(tmp);
+            return version;
+        }
+
+        internal static void CommitRollback(string version)
+        {
+            try { File.Copy(Paths.Exe, PrevFile, true); } catch { }
+            Replace(Paths.Exe + ".new");
             Log.Write("Лаунчер возвращён на версию " + version);
         }
     }

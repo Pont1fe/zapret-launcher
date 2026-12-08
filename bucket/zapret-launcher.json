@@ -11,7 +11,8 @@
     "hash":  "257fc261af087dbbf2a6f8ea216ee6d68c058b58230d46654a610a013c25326f",
     "installer":  {
                       "script":  [
-                                     "Start-Process \"$dir\\setup.exe\" -ArgumentList \u0027/S\u0027 -Verb RunAs -Wait"
+                                     "$setup = Start-Process \"$dir\\setup.exe\" -ArgumentList \u0027/S\u0027 -Verb RunAs -Wait -PassThru",
+                                     "if ($setup.ExitCode -ne 0) { throw \"Zapret Launcher setup failed with exit code $($setup.ExitCode).\" }"
                                  ]
                   },
     "uninstaller":  {

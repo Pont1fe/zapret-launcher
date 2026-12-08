@@ -250,7 +250,7 @@ namespace ZapretLauncher
             {
                 string path = null;
                 try { path = p.MainModule.FileName; } catch { }
-                if (path != null && !Util.ProcessAt(p, Paths.InZapret(@"bin\winws.exe")))
+                if (path != null && !Zapret.OwnsWinws(p))
                     list.Add(Make("dpi", "Запущена другая копия zapret: " + path));
             }
             string driver = ForeignWinDivert();

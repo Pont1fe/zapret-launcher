@@ -1179,6 +1179,100 @@ Section 'Перевод' {
     Check 'в «Что нового» есть текущая версия' ($whatsNew.ContainsKey((Field AppVersion Value))) 'True'
 }
 
+Section 'Архивы Flowseal 1.x и 2.x' {
+    foreach ($generation in 1, 2) {
+        $root = Join-Path $work "flowseal-$generation"
+        $release = Join-Path $root "release $generation"
+        $engineName = if ($generation -eq 1) { 'winws.exe' } else { 'winws2.exe' }
+        $engine = Join-Path $release "bin\$engineName"
+        $bat = Join-Path $release 'general.bat'
+        New-Item -ItemType Directory -Force (Join-Path $release 'bin'), (Join-Path $release 'lua') | Out-Null
+        New-Item -ItemType File $engine | Out-Null
+        Set-Content (Join-Path $release 'service.bat') ('set "LOCAL_VERSION=' + $generation + '.0.0"')
+        Set-Content $bat ('start "zapret" /min "%BIN%' + $engineName + '" --filter-tcp=443')
+        Check "Flowseal $generation без DLL и драйвера отклоняется" (Call Zapret DistributionDirectory $root) $null
+        foreach ($binary in 'WinDivert.dll', 'WinDivert64.sys', 'cygwin1.dll') {
+            New-Item -ItemType File (Join-Path $release "bin\$binary") | Out-Null
+        }
+        if ($generation -eq 2) {
+            Check 'Flowseal 2 без Lua отклоняется' (Call Zapret DistributionDirectory $root) $null
+            foreach ($lua in 'blobs.lua', 'zapret-lib.lua', 'zapret-antidpi.lua', 'wssize-compensate.lua', 'wssize-retry.lua') {
+                New-Item -ItemType File (Join-Path $release "lua\$lua") | Out-Null
+            }
+        }
+        Check "Flowseal $generation распознаётся" (Call Zapret DistributionDirectory $root) $release
+        Check "Flowseal $generation выбирает своё ядро" (Call Zapret EnginePath $release) $engine
+        Check "Flowseal $generation при откате лаунчера до 4.1.2" (Call Zapret NeedsLegacyEngine '4.1.2' $release) ($generation -eq 2)
+        Check "Flowseal $generation совместим с 4.1.3" (Call Zapret NeedsLegacyEngine '4.1.3' $release) 'False'
+        $psi = Call Zapret StrategyProcess $bat $engine
+        if ($generation -eq 1) {
+            Check 'Flowseal 1 запускает ядро напрямую' $psi.FileName $engine
+            Check 'Flowseal 1 передаёт аргументы стратегии' $psi.Arguments '--filter-tcp=443'
+        } else {
+            Check 'Flowseal 2 запускает официальный bat' $psi.FileName 'cmd.exe'
+            Check 'Flowseal 2 заключает путь к стратегии в кавычки' $psi.Arguments ('/d /c ""' + $bat + '""')
+            Check 'Flowseal 2 работает из папки распакованного архива' $psi.WorkingDirectory $release
+            Check 'Flowseal 2 пропускает отдельную проверку обновлений' $psi.EnvironmentVariables['NO_UPDATE_CHECK'] '1'
+        }
+        $current = Join-Path $root 'restored'
+        Call Zapret RecoverInstallation $current $release
+        Check "Flowseal $generation восстанавливается из резервной папки" (Call Zapret VersionOf $current) "$generation.0.0"
+    }
+}
+
+Section 'Прерванный откат ядра и каналы автокопии' {
+    foreach ($phase in 1, 2, 3) {
+        $root = Join-Path $work "rollback-phase-$phase"
+        $current = Join-Path $root 'zapret'
+        $old = Join-Path $root 'zapret.old'
+        $swap = "$current.swap"
+        $incoming = if ($phase -eq 1) { $old } else { $current }
+        $outgoing = if ($phase -eq 3) { $old } else { $swap }
+        New-Item -ItemType Directory -Force (Join-Path $incoming 'bin'), (Join-Path $outgoing 'bin') | Out-Null
+        Set-Content (Join-Path $incoming 'service.bat') 'set "LOCAL_VERSION=1.10.4"'
+        Set-Content (Join-Path $outgoing 'service.bat') 'set "LOCAL_VERSION=2.0.0"'
+        New-Item -ItemType File (Join-Path $incoming 'bin\winws.exe'), (Join-Path $outgoing 'bin\winws2.exe') | Out-Null
+        Call Zapret RecoverInstallation $current $old
+        Check "откат $phase сохраняет рабочее ядро" (Call Zapret VersionOf $current) $(if ($phase -eq 1) { '2.0.0' } else { '1.10.4' })
+        Check "откат $phase сохраняет резервное ядро" (Call Zapret VersionOf $old) $(if ($phase -eq 1) { '1.10.4' } else { '2.0.0' })
+        Check "откат $phase завершает обмен папок" (Test-Path $swap) 'False'
+    }
+    foreach ($operation in 'install', 'rollback') {
+        $root = Join-Path $work "pending-$operation"
+        $current = Join-Path $root 'zapret'
+        $backup = Join-Path $root 'zapret.old'
+        $prior = if ($operation -eq 'install') { $backup } else { "$current.swap" }
+        foreach ($entry in @(@($current, '2.0.0', 'winws2.exe'), @($prior, '1.10.4', 'winws.exe'))) {
+            New-Item -ItemType Directory -Force (Join-Path $entry[0] 'bin') | Out-Null
+            Set-Content (Join-Path $entry[0] 'service.bat') ('set "LOCAL_VERSION=' + $entry[1] + '"')
+            New-Item -ItemType File (Join-Path $entry[0] ('bin\' + $entry[2])) | Out-Null
+        }
+        $pending = if ($operation -eq 'install') { $current } else { $prior }
+        New-Item -ItemType File (Join-Path $pending ".launcher-$operation-pending") | Out-Null
+        Call Zapret RecoverInstallation $current $backup
+        Check "незавершённый $operation восстанавливает проверенное ядро" (Call Zapret VersionOf $current) '1.10.4'
+        Check "незавершённый $operation убирает метку" (Test-Path (Join-Path $current ".launcher-$operation-pending")) 'False'
+        if ($operation -eq 'rollback') {
+            Check 'отменённый откат сохраняет резервное ядро' (Call Zapret VersionOf $backup) '2.0.0'
+        }
+    }
+
+    $ipset = Join-Path $work 'test-ipset'
+    New-Item -ItemType Directory -Force (Join-Path $ipset 'lists') | Out-Null
+    $activeFile = Join-Path $ipset 'lists\ipset-all.txt'
+    [IO.File]::WriteAllText($activeFile, '')
+    $fetchFails = [Func[Threading.Tasks.Task[string]]] { throw 'download failed' }
+    Throws 'загрузка списка сообщает об ошибке' { (Call Zapret SetIpsetIn $ipset 'loaded' $fetchFails).GetAwaiter().GetResult() } 'download failed'
+    Check 'ошибка загрузки сохраняет режим IPSet' (Call Zapret IpsetMode $ipset) 'any'
+    $fetch = [Func[Threading.Tasks.Task[string]]] { [Threading.Tasks.Task]::FromResult('192.0.2.0/24') }
+    (Call Zapret SetIpsetIn $ipset 'loaded' $fetch).GetAwaiter().GetResult()
+    Check 'первая загрузка сразу включает список IPSet' (Call Zapret IpsetMode $ipset) 'loaded'
+    Check 'скачанный список находится в активном файле' ([IO.File]::ReadAllText($activeFile)) '192.0.2.0/24'
+
+    $channelDirectory = if (Field AppVersion IsTest) { 'ZapretLauncherTest' } else { 'ZapretLauncher' }
+    Check 'автокопия находится в папке текущего канала' (Split-Path (Split-Path (Field SettingsBackup AutoFile)) -Leaf) $channelDirectory
+}
+
 Section 'Исправления аудита: файлы, импорт и откат' {
     Add-Type -Path (Join-Path $PSScriptRoot 'DownloadProbe.cs') -ReferencedAssemblies System.Net.Http
     foreach ($userCancellation in $false,$true) {
