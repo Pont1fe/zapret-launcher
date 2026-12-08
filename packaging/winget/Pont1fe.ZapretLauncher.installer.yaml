@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: Pont1fe.ZapretLauncher
-PackageVersion: 4.1.3.1
+PackageVersion: 4.1.4
 InstallerType: exe
 Scope: machine
 InstallModes:
@@ -19,7 +19,7 @@ AppsAndFeaturesEntries:
     ProductCode: ZapretLauncher
 Installers:
   - Architecture: neutral
-    InstallerUrl: https://github.com/Pont1fe/zapret-launcher/releases/download/v4.1.3.1/ZapretLauncherSetup.exe
-    InstallerSha256: C08C5664B5377B913AE8B6F707902FFAEE6706C1DBD0828019B908815F61F5D0
+    InstallerUrl: https://github.com/Pont1fe/zapret-launcher/releases/download/v4.1.4/ZapretLauncherSetup.exe
+    InstallerSha256: E4DE76B97DCDC9AF76EA714ECE924DB230D32E8195DB70845B9A0CB3408038ED
 ManifestType: installer
 ManifestVersion: 1.6.0
