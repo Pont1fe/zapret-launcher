@@ -1,0 +1,42 @@
+name: Windows setup upgrade to 4.4.0
+on:
+  push:
+    branches: ['ci/upgrade-440-9531d0a4']
+
+permissions:
+  contents: write # draft asset access, token only given to the download step
+
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['4.3.0', '4.1.4']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the two installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD: ${{ matrix.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+          $assets = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets"
+          if ($env:OLD -eq '4.3.0') {
+            Invoke-WebRequest "$assets/975465509" -Headers $headers -OutFile before.exe
+            $expected = 'B0F0C9D1205E0846F5C7A17A02CD63E570B4BDF6D63871E851D023B04ED1CB6D'
+          } else {
+            Invoke-WebRequest "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v4.1.4/ZapretLauncherSetup.exe" -OutFile before.exe
+            $expected = 'B1A531AC61E7122009215A62660F91F5EF298DF8FFA3845DF7421397B2B4E9CA'
+          }
+          Invoke-WebRequest "$assets/975465533" -Headers $headers -OutFile after.exe
+          if ((Get-FileHash before.exe).Hash -ne $expected) { throw 'Previous installer checksum mismatch' }
+          if ((Get-FileHash after.exe).Hash -ne '9531D0A4E5B160E36683143BD46AD54C6B41ED1235277761ACF190A672CC5A83') { throw 'New installer checksum mismatch' }
+      - name: Install, save settings, upgrade and check shortcuts, registry and user data
+        shell: powershell
+        run: ./tests/upgrade-43-to-44.ps1 -BeforeSetup ./before.exe -AfterSetup ./after.exe -BeforeVersion '${{ matrix.version }}'
