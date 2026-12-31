@@ -54,8 +54,9 @@ jobs:
       # Never publish a release if the demo window could not open.
       - name: UI tests
         shell: powershell
+        timeout-minutes: 4
         run: |
-          $release = $env:GITHUB_REF -like 'refs/tags/v*'
+          $release = $env:GITHUB_REF -like 'refs/tags/v*' -or $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch'
           ./tests/ui.ps1 -RequireDesktop:$release
           exit $LASTEXITCODE
 

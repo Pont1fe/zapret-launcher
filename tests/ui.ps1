@@ -47,12 +47,21 @@ $lt = T 'Launcher'
 $l = [Activator]::CreateInstance($lt, $IF, $null, @($false, $cfg), $null)
 $w = $lt.GetField('window', $IF).GetValue($l)
 function Call([string]$m) { $lt.GetMethod($m, $IF).Invoke($l, [object[]]$args) }
-function Pump([int]$ms) { $f = New-Object Windows.Threading.DispatcherFrame; $t = New-Object Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromMilliseconds($ms); $t.Add_Tick({ $t.Stop(); $f.Continue = $false }.GetNewClosure()); $t.Start(); [Windows.Threading.Dispatcher]::PushFrame($f) }
+function Pump([int]$ms) {
+    $f = [Windows.Threading.DispatcherFrame]::new()
+    # При программном рендеринге очередь Render может непрерывно опережать Background.
+    $t = [Windows.Threading.DispatcherTimer]::new([Windows.Threading.DispatcherPriority]::Normal)
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ $t.Stop(); $f.Continue = $false }.GetNewClosure())
+    $t.Start()
+    try { [Windows.Threading.Dispatcher]::PushFrame($f) } finally { $t.Stop() }
+}
 function Page { foreach ($p in 'Home', 'Strategies', 'Vpn', 'Domains', 'Settings', 'Log') { if ($w.FindName("Page$p").Visibility -eq 'Visible') { return $p } } }
 function Nav([string]$name) { $w.FindName("Nav$name").IsChecked = $true; Pump 300 }
 function Click([string]$el) { $b = $w.FindName($el); $b.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent, $b))); Pump 300 }
 function Up([string]$el) { $e = $w.FindName($el); $a = New-Object Windows.Input.MouseButtonEventArgs ([Windows.Input.Mouse]::PrimaryDevice, 0, [Windows.Input.MouseButton]::Left); $a.RoutedEvent = [Windows.UIElement]::MouseLeftButtonUpEvent; $e.RaiseEvent($a); Pump 300 }
 function State([string]$card, [bool]$on) {
+    Write-Host "Home state: $card, active=$on"
     $lt.GetField('cardState', $IF).SetValue($l, $null); $lt.GetField('visualActive', $IF).SetValue($l, $null)
     Call 'UpdateCardState' $card | Out-Null; Call 'SetActive' $on | Out-Null; Call 'UpdateGreeting' | Out-Null; Pump 200
     $w.FindName('PowerStatus').Text = $(if ($card -eq 'on') { 'Включён' } elseif ($card -eq 'pause') { 'Пауза' } else { 'Выключен' })
@@ -758,6 +767,7 @@ try {
     Check 'без серверов: верхняя карточка' $w.FindName('HomeVpnInfo').Text 'Сервер не добавлен'
     foreach ($s in $saved) { $cfg.VpnServers.Add($s) }
     # живые картинки: сторож спит, VPN выключен, идёт подбор
+    Write-Host 'Home watchdog and strategy selection'
     $cfg.Watchdog = $false; $lt.GetField('vpnRunning', $IF).SetValue($l, $false); Call 'UpdateGreeting' | Out-Null
     Check 'сторож спит — «zZ» на щите' $w.FindName('IllWatchCheck').Text 'zZ'
     Check 'VPN выключен — круг серый' ([string]$w.FindName('IllVpnCircle').Fill -eq [string]$app.Resources['IconBg']) 'True'
@@ -765,6 +775,7 @@ try {
     Check 'подбор — заголовок карточки стратегии' $w.FindName('IllStratTitle').Text 'Идёт подбор'
     Check 'подбор — счётчик в подписи' $w.FindName('IllStratSub').Text 'Подбор 5 / 19'
     Check 'при завершении стрелки подбора остановлены' $lt.GetField('illStratSpinning',$IF).GetValue($l) 'False'
+    Write-Host 'Home selection motion'
     $lt.GetField('exiting',$IF).SetValue($l,$false)
     Call 'RefreshHomeActivity'
     Check 'подбор на главной учитывает системные эффекты' $lt.GetField('illStratSpinning',$IF).GetValue($l) ([Windows.SystemParameters]::ClientAreaAnimation)
@@ -808,6 +819,7 @@ try {
     Pump 300; Capture 'home-routes-dark'
     Click 'BtnHomeTeal'
     Check 'быстрый акцент на главной' $cfg.Accent 'teal'
+    Write-Host 'Home motion and visibility'
     $lt.GetField('exiting',$IF).SetValue($l,$false)
     Call 'RefreshHomeActivity'
     Check 'волны учитывают системную настройку' $lt.GetField('wavesPlaying',$IF).GetValue($l) ([Windows.SystemParameters]::ClientAreaAnimation)
@@ -852,6 +864,7 @@ try {
     # Данные для отрисовки только в памяти демо-процесса. Не вызываем ни Apply, ни Clear.
     $policyField = (T 'VpnFirewall').GetField('applied',$SF)
     $beforePolicy = $policyField.GetValue($null)
+    Write-Host 'Home IP hold, drop and recovery'
     $policyArgs = [object[]]@('demo', [string[]]@('C:\Demo\One.exe','C:\Demo\Two.exe'), [uint64]1, [string[]]@('C:\Demo\Two.exe'))
     try {
         $policyField.SetValue($null, [Activator]::CreateInstance($policyField.FieldType, $policyArgs))
