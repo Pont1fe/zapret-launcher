@@ -1,5 +1,5 @@
 {
-    "version":  "4.1.4",
+    "version":  "4.4.0",
     "description":  "Discord, YouTube and Telegram work again in one click: a launcher for zapret with a built-in VPN client",
     "homepage":  "https://github.com/Pont1fe/zapret-launcher",
     "license":  "MIT",
@@ -7,8 +7,8 @@
                   "Installed to C:\\ZapretLauncher by its own installer (needs administrator rights).",
                   "The launcher updates itself; scoop update is optional."
               ],
-    "url":  "https://github.com/Pont1fe/zapret-launcher/releases/download/v4.1.4/ZapretLauncherSetup.exe#/setup.exe",
-    "hash":  "b1a531ac61e7122009215a62660f91f5ef298df8ffa3845df7421397b2b4e9ca",
+    "url":  "https://github.com/Pont1fe/zapret-launcher/releases/download/v4.4.0/ZapretLauncherSetup.exe#/setup.exe",
+    "hash":  "5e2640569d814c1fe5c50496361b4caa38cc3a28d4523cb0cb531aa277031016",
     "installer":  {
                       "script":  [
                                      "$setup = Start-Process \"$dir\\setup.exe\" -ArgumentList \u0027/S\u0027 -Verb RunAs -Wait -PassThru",
