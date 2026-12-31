@@ -32,8 +32,8 @@
 
 ```powershell
 powershell.exe -NoProfile -File .\build.ps1
-powershell.exe -NoProfile -File .\tests\run.ps1
-powershell.exe -NoProfile -STA -File .\tests\ui.ps1 -RequireDesktop
+powershell.exe -NoProfile -File .\tests\run.ps1 -Exe .\dist\ZapretLauncher.exe -Setup .\dist\ZapretLauncherSetup.exe
+powershell.exe -NoProfile -STA -File .\tests\ui.ps1 -Exe .\dist\ZapretLauncher.exe -RequireDesktop
 ```
 
 В `dist\` появятся `ZapretLauncher.exe` и `ZapretLauncherSetup.exe`. В версии продукта основной сборки указан номер `4.4.0`. Стандартная папка установки — `C:\ZapretLauncher`, ярлык — `Zapret Launcher`. Установка поверх основной версии сохраняет её настройки. Настройки тестовой версии находятся отдельно.
