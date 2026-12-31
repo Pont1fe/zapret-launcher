@@ -106,7 +106,7 @@ namespace ZapretLauncher
                 if (b != null && b.Tag is string) ToggleFavorite((string)b.Tag);
             }));
 
-            Click("BtnCheck", () => RunBusy(() => CheckUpdates(false, false), "Проверка…"));
+            Click("BtnCheck", () => RunBusy(CheckUpdates, "Проверка…"));
             Click("BtnInstallUpdate", InstallZapretUi);
             Click("BtnMain", RepairConnectionUi);
             Click("BtnAdvancedPick", () => StartAutoPickUi(false));
@@ -122,11 +122,21 @@ namespace ZapretLauncher
             Click("BtnFixDiscord", FixDiscordUi);
             // VPN
 
-            Click("ChipVpn", async () => { await ToggleVpn(); E<ToggleButton>("ChipVpn").IsChecked = vpnRunning && !VpnSwitching; });
+            Click("ChipVpn", ToggleVpn);
             Click("BtnVpnAdd", AddVpnServers);
-            Click("BtnVpnPing", PingVpnServers);
-            Click("BtnVpnBest", SelectBestServer);
+            BindServerTable();
+            BindPresets();
+            Click("BtnVpnPing", () => PingVpnSource(false));
+            Click("BtnVpnBest", () => SelectBestServer(true));
+            Click("BtnVpnBestSpeed", () => SelectBestServer(true, true));
             Click("BtnVpnSpeed", SpeedTestServers);
+            ClickSync("BtnVpnMeasurements", ImportVpnMeasurements);
+            ClickSync("VpnAnsweredOnly", () =>
+            {
+                vpnAnsweredOnly = E<ToggleButton>("VpnAnsweredOnly").IsChecked == true;
+                previewPaused = false;
+                RefreshVpnUi();
+            });
             Click("BtnVpnHealth", RetryVpnHealth);
             ClickSync("BtnVpnHealthServers", () =>
             {
@@ -143,10 +153,15 @@ namespace ZapretLauncher
             Click("BtnVpnQrFile", QrFromFile);
             Click("BtnVpnQrScreen", QrFromScreen);
             Click("BtnVpnAwgFile", AwgFromFile);
-            ClickSync("SwVpnAuto", () => { cfg.VpnAutoBest = E<CheckBox>("SwVpnAuto").IsChecked == true; cfg.Save(); });
+            ClickSync("SwVpnAuto", () => { cfg.VpnAutoBest = E<CheckBox>("SwVpnAuto").IsChecked == true; CancelAutoWait(); cfg.Save(); RefreshVpnUi(); });
+            ClickSync("BtnVpnPolicy", ShowAutoPolicy);
+            ClickSync("BtnVpnDefer", () => SetRouteDraft(VpnRouteDraft.Copy(cfg)));
+            ClickSync("BtnVpnDraftCancel", () => SetRouteDraft(null));
+            Click("BtnVpnDraftApply", ApplyDraftNow);
             ClickSync("VpnFavoritesOnly", () =>
             {
                 vpnFavoritesOnly = E<ToggleButton>("VpnFavoritesOnly").IsChecked == true;
+                previewPaused = false;
                 vpnTab = null;
                 RefreshVpnUi();
             });
@@ -175,11 +190,11 @@ namespace ZapretLauncher
             Click("BtnVpnListFile", async () => { string text = ReadListFile(); if (text != null) await AddVpnListItems(text); });
             Click("BtnVpnRoutesImport", ImportRoutes);
             ClickSync("BtnVpnRoutesExport", ExportRoutes);
-            Click("VpnModeSplit", async () => { if (filling || cfg.VpnMode == "split") return; cfg.VpnMode = "split"; await ApplyVpnChanges(); });
-            Click("VpnModeAll", async () => { if (filling || cfg.VpnMode == "all") return; cfg.VpnMode = "all"; await ApplyVpnChanges(); });
-            Click("VpnModeRu", async () => { if (filling || cfg.VpnMode == "ru") return; cfg.VpnMode = "ru"; await ApplyVpnChanges(); });
+            Click("VpnModeSplit", () => EditRouteMode("split"));
+            Click("VpnModeAll", () => EditRouteMode("all"));
+            Click("VpnModeRu", () => EditRouteMode("ru"));
             TextBox vpnSearch = E<TextBox>("VpnSearch");
-            vpnSearch.TextChanged += delegate { Text("VpnSearchHint").Visibility = vpnSearch.Text.Length > 0 ? Visibility.Collapsed : Visibility.Visible; RefreshVpnUi(); };
+            vpnSearch.TextChanged += delegate { previewPaused = false; Text("VpnSearchHint").Visibility = vpnSearch.Text.Length > 0 ? Visibility.Collapsed : Visibility.Visible; RefreshVpnUi(); };
             foreach (string pane in new[] { "Servers", "Routes", "Conn" })
             {
                 string p = pane;
@@ -192,6 +207,7 @@ namespace ZapretLauncher
                         E<FrameworkElement>("VpnPane" + q).Visibility = q == p ? Visibility.Visible : Visibility.Collapsed;
                     SlideIn(E<FrameworkElement>("VpnPane" + p), from);
                     vpnConnShown = p == "Conn";   // журнал обновляется, только пока открыта его вкладка
+                    if (p == "Servers") RefreshVpnUi();
                     await RefreshConnections();
                 };
             }
@@ -203,7 +219,7 @@ namespace ZapretLauncher
             }
             ShowSettingsGroup("main");
             ClickSync("BtnVpnHelpOk",() => { cfg.VpnHelpDone = true; cfg.Save(); RefreshVpnUi(); });
-            Click("BtnVpnToggle", async () => { if (CurrentServer != null && !busy) await ToggleVpn(); });
+            Click("BtnVpnToggle", ToggleVpn);
             ClickSync("BtnVpnProtection", () =>
             {
                 OpenVpnRoutes();

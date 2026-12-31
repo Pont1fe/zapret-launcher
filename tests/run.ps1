@@ -1,17 +1,22 @@
 ﻿param([string]$Exe = (Join-Path $PSScriptRoot '..\dist\ZapretLauncher.exe'),
-      [string]$Setup = (Join-Path (Split-Path $Exe) 'ZapretLauncherSetup.exe'))
+      [string]$Setup = (Join-Path (Split-Path $Exe) 'ZapretLauncherSetup.exe'),
+      [Parameter(DontShow)][string]$TestRoot)
 # Тесты логики лаунчера: вызывают чистые функции собранного exe через reflection.
 # Окно не открывается, лаунчер не запускается, winws, VPN, hosts и настройки не трогаются — поэтому тесты безопасно
 # запускать и в GitHub Actions, и на компьютере с работающим лаунчером. Не добавляйте сюда вызовы, которые что-то меняют в системе.
 # Запуск: powershell -ExecutionPolicy Bypass -File tests\run.ps1   (сначала build.ps1)
 $ErrorActionPreference = 'Stop'
+if (!$TestRoot) {
+    & "$PSScriptRoot\isolated.ps1" -TestScript $PSCommandPath -TestArgs @('-Exe', $Exe, '-Setup', $Setup)
+    exit $LASTEXITCODE
+}
+# Все вспомогательные файлы, включая соседнюю папку для проверки установщика, остаются в одном прогоне.
+$env:TEMP = $env:TMP = $TestRoot
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 
 # exe копируется во временную папку: Paths.Root — папка exe, и всё, что лаунчер мог бы туда записать, останется там.
-# Загруженный exe занят до конца процесса, поэтому папка одна и та же и перезаписывается при следующем запуске
-$work = Join-Path ([IO.Path]::GetTempPath()) 'zl-tests'
-if (Test-Path $work) { Remove-Item (Join-Path $work '*') -Recurse -Force -ErrorAction SilentlyContinue } else { New-Item -ItemType Directory $work | Out-Null }
-Copy-Item $Exe (Join-Path $work 'ZapretLauncher.exe') -Force
+$work = (New-Item -ItemType Directory -Path (Join-Path $TestRoot 'app')).FullName
+Copy-Item -LiteralPath $Exe -Destination (Join-Path $work 'ZapretLauncher.exe')
 $asm = [Reflection.Assembly]::LoadFile((Join-Path $work 'ZapretLauncher.exe'))
 
 $script:fails = 0; $script:passed = 0
@@ -192,6 +197,12 @@ Section 'Ключи VPN' {
     Throws 'неизвестная схема' { Call Vpn BuildOutbound 'socks://u@h.example.com:1080' } 'Неизвестный тип ссылки'
     $xh = 'vless://u@x.example.com:443?type=xhttp&security=reality&pbk=K&sid=1&path=%2Fx#X'
     Check 'xhttp идёт через Xray' (Call Vpn NeedsXray $xh) 'True'
+    $tcp = 'vless://u@h.example.com:443?type=tcp&security=tls'
+    Check 'повтор через Xray доступен для TCP' (Call Vpn AlternateXray $tcp) 'True'
+    Check 'повтор не подменяет транспорт XHTTP на TCP' (Call Vpn AlternateXray $xh) 'False'
+    Check 'повтор пропускает TCP с HTTP-заголовком' (Call Vpn AlternateXray ($tcp + '&headerType=http')) 'False'
+    $probe = (Call Vpn XrayClientConfig $tcp 10809 $true) | ConvertFrom-Json
+    Check 'повтор через Xray сохраняет TCP' $probe.outbounds[0].streamSettings.network 'tcp'
     Check 'обычный vless — без Xray' (Call Vpn NeedsXray 'vless://u@h.example.com:443?type=ws') 'False'
     $o = Call Vpn BuildOutbound $xh
     Check 'xhttp: sing-box отдаёт трафик в локальный SOCKS' ("{0} {1}" -f $o['type'], $o['server']) 'socks 127.0.0.1'
@@ -448,7 +459,6 @@ Section 'AmneziaWG' {
     Throws 'ключ не подставлен' { Call Awg Check ($conf -replace 'PrivateKey = .*', 'PrivateKey = $WIREGUARD_CLIENT_PRIVATE_KEY') } 'нет ключа'
     Throws 'не файл настроек' { Call Awg Check 'просто текст' } 'не файл настроек'
     Throws 'повреждённый ключ' { (Call Vpn Parse 'amneziawg://%%%#x').GetAwaiter().GetResult() } 'повреждён'
-    Check 'пинг: UDP, без проверки' (Call Vpn Ping $de).GetAwaiter().GetResult() '-2'
     # проверка серверов, где только AmneziaWG: без тестового ядра sing-box (и без его скачивания)
     $servers = [Activator]::CreateInstance([Collections.Generic.List`1].MakeGenericType((TypeOf VpnServer)))
     $servers.Add($de); $servers.Add((Call Awg FromConf $conf 'nl.conf'))
@@ -594,6 +604,226 @@ Section 'Сторож' {
     Check 'при VPN перезапуска не было' ("{0} {1}" -f (Prop $w Restarted), (Fails $w 1 -vpn $vpnOn)) 'False Wait'
 }
 
+Section 'Профили, пробное подключение и защита IP' {
+    Check 'меньше половины серверов' (Call Launcher LargeRemoval 559 279) 'False'
+    Check 'половина серверов' (Call Launcher LargeRemoval 10 5) 'True'
+    Check 'массовое исчезновение' (Call Launcher LargeRemoval 559 500) 'True'
+    Check 'сбой контрольного запроса перепроверяется' (Call Launcher TrialExpired 119 1) 'False'
+    Check 'истёк срок подтверждения' (Call Launcher TrialExpired 120 0) 'True'
+    Check 'повторный сбой завершает пробу' (Call Launcher TrialExpired 12 2) 'True'
+    $flags42 = [Reflection.BindingFlags]'Instance,NonPublic,Public'
+    $guard42 = [Activator]::CreateInstance((TypeOf VpnAppProfile))
+    $guard42.Server = 'test'
+    $guard42.ExpectedIp = '203.0.113.4'
+    $mustBlock = $guard42.GetType().GetMethod('MustBlock', $flags42)
+    Check 'обычный профиль предупреждает без блокировки' $mustBlock.Invoke($guard42,@('203.0.113.5')) 'False'
+    $guard42.RequireExpectedIp = $true
+    Check 'до подтверждения выход закрыт' $mustBlock.Invoke($guard42,[object[]]::new(1)) 'True'
+    Check 'подтверждённый IP разрешён' $mustBlock.Invoke($guard42,@('203.0.113.4')) 'False'
+    Check 'после смены IP выход закрыт' $mustBlock.Invoke($guard42,@('203.0.113.5')) 'True'
+    $sample42 = [Activator]::CreateInstance((TypeOf Config))
+    $sample42.Strategy = 'general.bat'
+    $sample42.VpnDomains.Add('first.example.org')
+    $saved42 = Call ConnectionPreset Capture $sample42 'Игры'
+    $sample42.VpnDomains.Clear()
+    Check 'копия не зависит от списка настроек' $saved42.Routes.Domains[0] 'first.example.org'
+    $saved42.GetType().GetMethod('Apply',$flags42).Invoke($saved42,@($sample42))
+    Check 'восстановление маршрута' $sample42.VpnDomains[0] 'first.example.org'
+    Check 'выбор профиля' $sample42.SelectedPreset 'Игры'
+    $sample42.TrialBackup = $saved42
+    $sample42.VpnMode = 'all'
+    $sample42.VpnDomains.Clear()
+    $sample42.SelectedPreset = 'Пробный'
+    $sample42.Save()
+    $after42 = Call Config Load
+    Check 'второе чтение не отменяет активную пробу' $after42.SelectedPreset 'Пробный'
+    Check 'резервный снимок остаётся на диске' ($null -ne (Call Config Load).TrialBackup) 'True'
+    Check 'возврат после захвата мьютекса' $after42.GetType().GetMethod('RecoverTrial',$flags42).Invoke($after42,@()) 'True'
+    Check 'после аварийного закрытия возвращается прежний профиль' $after42.SelectedPreset 'Игры'
+    Check 'восстановление доменов из файла' $after42.VpnDomains[0] 'first.example.org'
+    Check 'проба сброшена' ($null -eq $after42.TrialBackup) 'True'
+    Check 'повторное чтение оставляет рабочий профиль' (Call Config Load).SelectedPreset 'Игры'
+    $saved42.Server = 'missing-server'
+    $sample42.TrialBackup = $saved42
+    Check 'нет тихого переключения на первый сервер' $sample42.GetType().GetMethod('RecoverTrial',$flags42).Invoke($sample42,@()) 'False'
+    Check 'снимок доступен для ручного выбора замены' ($null -ne $sample42.TrialBackup) 'True'
+    $sample42.TrialBackup = $null
+    $saved42.Server = $null
+    $node42 = [Activator]::CreateInstance((TypeOf VpnServer))
+    $node42.Link = 'vless://11111111-2222-3333-4444-555555555555@node.example.org:443#A'
+    $node42.Name = 'Finland'
+    $node42.SubscriptionId = 'scope-A'
+    $sample42.VpnServers.Add($node42)
+    $sample42.VpnSelected = 0
+    $sample42.VpnAutoBest = $true
+    $sample42.VpnAutoFallback = $false
+    $sample42.VpnAutoSource = 'scope-B'
+    $policy42 = Call ConnectionPreset Capture $sample42 'Работа'
+    $allows42 = $policy42.GetType().GetMethod('PermitsServer',$flags42)
+    Check 'не подключаем исключённую подписку' $allows42.Invoke($policy42,@($sample42,$node42)) 'False'
+    $sample42.VpnAutoSource = 'scope-A'
+    Check 'сервер разрешён фильтром' $allows42.Invoke($policy42,@($sample42,$node42)) 'True'
+    $same42 = $policy42.GetType().GetMethod('IsCurrent',$flags42)
+    Check 'профиль совпадает' $same42.Invoke($policy42,@($sample42)) 'True'
+    $sample42.VpnDomains.Add('second.example.org')
+    Check 'смена доменов меняет отметку профиля' $same42.Invoke($policy42,@($sample42)) 'False'
+    $sample42.VpnDomains.Clear()
+    $query42 = Call ConnectionPreset Capture $sample42 'Домены'
+    $query42.Routes.Domains.Add('game.example.org')
+    $trialType42 = TypeOf 'Launcher+TrialTargets'
+    $trial42 = [Activator]::CreateInstance($trialType42,$flags42,$null,[object[]]@($sample42,$query42),$null)
+    $probes42 = [Activator]::CreateInstance([Collections.Generic.List`1].MakeGenericType((TypeOf SiteResult)))
+    $control42 = [Activator]::CreateInstance((TypeOf SiteResult))
+    $control42.Name = (TypeOf Sites).GetField('Control').GetRawConstantValue()
+    $control42.Ok = $true
+    $probes42.Add($control42)
+    $target42 = [Activator]::CreateInstance((TypeOf SiteResult))
+    $target42.Name = 'game.example.org'
+    $target42.Ok = $true
+    $probes42.Add($target42)
+    $pass42 = $trialType42.GetMethod('Passed',$flags42)
+    Check 'контроль и сайт доступны до пробы' $pass42.Invoke($trial42,@($probes42,$true)) 'True'
+    $target42.Ok = $false
+    Check 'контроль не скрывает обрыв сайта' $pass42.Invoke($trial42,@($probes42,$false)) 'False'
+    $target42.Ok = $true
+    $target42.GetType().GetField('StatusCode',$flags42).SetValue($target42,503)
+    Check 'HTTP 503 не принимается за успех' $pass42.Invoke($trial42,@($probes42,$false)) 'False'
+    $probes42.Reverse()
+    Check 'контроль с успешным ответом имеет приоритет над HTTP 503' (Call Sites BestControl ($probes42.ToArray())).Name $control42.Name
+    $probes42.Reverse()
+    $target42.GetType().GetField('StatusCode',$flags42).SetValue($target42,204)
+    Check 'сайт восстановился' $pass42.Invoke($trial42,@($probes42,$false)) 'True'
+    $feed42 = [Activator]::CreateInstance((TypeOf VpnSubscription))
+    $feed42.Id = 'scope-A'
+    $node42.Favorite = $true
+    $node42.Alias = 'Работа #1'
+    $sample42.VpnOn = $true
+    $incoming42 = [Activator]::CreateInstance($sample42.VpnServers.GetType())
+    $other42 = [Activator]::CreateInstance((TypeOf VpnServer))
+    $other42.Link = 'vless://22222222-2222-3333-4444-555555555555@other.example.org:443'
+    $incoming42.Add($other42)
+    $rename42 = [Activator]::CreateInstance((TypeOf VpnServer))
+    $rename42.Link = $node42.Link.Split('#')[0] + '#B'
+    $incoming42.Add($rename42)
+    $feed42.GetType().GetMethod('ReplaceServers',$flags42).Invoke($feed42,[object[]]@($sample42,$incoming42))
+    Check 'переименование без дубликата' $sample42.VpnServers.Count 2
+    Check 'выбор после перестановки' $sample42.VpnSelected 1
+    Check 'звёздочка при смене подписи' $sample42.VpnServers[1].Favorite 'True'
+    Check 'своё имя при смене подписи' $sample42.VpnServers[1].Alias 'Работа #1'
+    Check 'своё имя только у совпавшего сервера' ([string]::IsNullOrEmpty($sample42.VpnServers[0].Alias)) 'True'
+    Check 'имя отображается вместо подписи провайдера' (Call Launcher ServerTitle $sample42.VpnServers[1]) 'Работа #1'
+    Check 'ссылка в имени не сохраняется' (Call Launcher ValidServerAlias 'https://example.org/key') 'False'
+    Check 'многострочное имя не принимается' (Call Launcher ValidServerAlias ("Узел" + [char]10 + "Группа")) 'False'
+    Check 'ограничение длины имени' (Call Launcher ValidServerAlias ('д' * 33)) 'False'
+    Check 'профиль находит прежний сервер после смены подписи' ($null -ne $policy42.GetType().GetMethod('Resolve',$flags42).Invoke($policy42,@($sample42))) 'True'
+    $sample42.VpnAutoSource = $null
+    $sample42.VpnAutoCountries = [Collections.Generic.List[string]]::new()
+    $sample42.VpnAutoCountries.Add('NO_MATCH')
+    Check 'жёсткое исключение страны при смене профиля' $allows42.Invoke($policy42,@($sample42,$rename42)) 'False'
+    $sample42.VpnAutoCountries.Clear()
+    $copyA42 = [Activator]::CreateInstance((TypeOf VpnServer))
+    $copyB42 = [Activator]::CreateInstance((TypeOf VpnServer))
+    $copyA42.Link = $node42.Link.Split('#')[0] + '#X'
+    $copyB42.Link = $node42.Link.Split('#')[0] + '#Y'
+    $oldNames42 = [Activator]::CreateInstance($sample42.VpnServers.GetType())
+    $oldNames42.Add($node42)
+    $pool42 = [Activator]::CreateInstance($sample42.VpnServers.GetType())
+    $pool42.Add($copyA42)
+    $pool42.Add($copyB42)
+    $match42 = (TypeOf VpnSubscription).GetMethod('MatchServers',[Reflection.BindingFlags]'Static,NonPublic,Public')
+    Check 'две равнозначные замены не выбираются случайно' $match42.Invoke($null,@($oldNames42,$pool42)).Count 0
+    $copyB42.Link = $node42.Link
+    Check 'полная ссылка важнее совпадения имени узла' $match42.Invoke($null,@($oldNames42,$pool42))[$node42].Link $node42.Link
+    $unavailable42 = [Activator]::CreateInstance((TypeOf VpnServer))
+    $unavailable42.Link = $rename42.Link
+    $unavailable42.MissingFromSubscription = $true
+    Check 'исчезнувший узел не предлагается для подключения' $allows42.Invoke($policy42,@($sample42,$unavailable42)) 'False'
+    $direct42 = [Activator]::CreateInstance((TypeOf VpnAppProfile))
+    $direct42.App = 'C:\Game\game.exe'
+    $direct42.Server = (TypeOf VpnAppProfile).GetField('Direct',[Reflection.BindingFlags]'Static,NonPublic,Public').GetRawConstantValue()
+    Check 'прямой выход и правило по имени конфликтуют' (Call Launcher DirectConflict $direct42 ([string[]]@('game.exe')) $false ([string[]]@())) 'True'
+    Check 'прямой выход и защита конфликтуют' (Call Launcher DirectConflict $direct42 ([string[]]@()) $true ([string[]]@($direct42.App))) 'True'
+    Check 'отключённая защита не создаёт конфликт' (Call Launcher DirectConflict $direct42 ([string[]]@()) $false ([string[]]@($direct42.App))) 'False'
+    $prevTrial42 = Call Config Load
+    $prevTrial42.TrialBackup = $saved42
+    $prevTrial42.TrialBackup.Server = 'no-server'
+    $prevTrial42.Save()
+    $pending42 = Call Config Load
+    Check 'не найден сервер, сохраняем ручной возврат' $pending42.GetType().GetMethod('RecoverTrial',$flags42).Invoke($pending42,@()) 'False'
+    Check 'восстановление не теряется после запуска' ($null -ne (Call Config Load).TrialBackup) 'True'
+    $pending42.TrialBackup.Source = $rename42.SubscriptionId
+    $pending42.TrialBackup.Server = Call VpnAppProfile ServerId $rename42.Link
+    $pending42.VpnServers.Add($rename42)
+    Check 'можно восстановить с выбранной заменой' $pending42.GetType().GetMethod('RecoverTrial',$flags42).Invoke($pending42,@()) 'True'
+    $saved42.Server = $null
+    $saved42.Strategy = '..\other.bat'
+    Check 'выход из папки запрещён' $saved42.GetType().GetMethod('Valid',$flags42).Invoke($saved42,@()) 'False'
+}
+
+Section 'Проверка IP в двух сеансах' {
+    $sessionType = TypeOf 'Launcher+ProfileIpChecks'
+    $oldSession = [Activator]::CreateInstance($sessionType,$true)
+    $newSession = [Activator]::CreateInstance($sessionType,$true)
+    $pending = [Threading.Tasks.TaskCompletionSource[string]]::new()
+    $ready = [Threading.Tasks.TaskCompletionSource[string]]::new()
+    $ready.SetResult('192.0.2.2')
+    $calls = @{ Count = 0 }
+    $firstProbe = [Func[Threading.Tasks.Task[string]]]{ $calls.Count++; return $pending.Task }
+    $nextProbe = [Func[Threading.Tasks.Task[string]]]{ $calls.Count++; return $ready.Task }
+    $one = $oldSession.Check('server',$firstProbe)
+    $two = $oldSession.Check('server',$nextProbe)
+    Check 'параллельные запросы выхода объединены' $calls.Count 1
+    $three = $newSession.Check('server',$nextProbe)
+    Check 'новое подключение не ждёт старый запрос' $three.IsCompleted 'True'
+    $pending.SetResult('192.0.2.1')
+    if (![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($one,$two,$three),3000)) { throw 'Проверка IP не завершилась' }
+    Check 'новый сеанс получил свой IP' $three.Result '192.0.2.2'
+    Check 'оба старых запроса получили исходный IP' ($one.Result + '/' + $two.Result) '192.0.2.1/192.0.2.1'
+    Check 'повторная проверка не использует завершённый запрос' ($oldSession.Check('server',$nextProbe)).Result '192.0.2.2'
+}
+
+Section 'Счётчики сети на главной' {
+    $before = [Collections.Generic.Dictionary[string,long[]]]::new()
+    $after = [Collections.Generic.Dictionary[string,long[]]]::new()
+    $before['lan'] = [long[]]@(1,2)
+    $after['lan'] = [long[]]@(1000001,1000002)
+    Check 'приём и передача в Мбит/с' (Call Launcher HomeNetworkMbps $before $after ([double]2)) 8
+    Check 'после долгой паузы нет скачка скорости' ($null -eq (Call Launcher HomeNetworkMbps $before $after ([double]9))) 'True'
+    $after['lan'] = [long[]]@(0,3000000)
+    Check 'сброс счётчика исключает замер' ($null -eq (Call Launcher HomeNetworkMbps $before $after ([double]2))) 'True'
+    $after.Clear()
+    $after['wifi'] = [long[]]@(1000001,1000002)
+    Check 'смена адаптера начинает новый замер' ($null -eq (Call Launcher HomeNetworkMbps $before $after ([double]2))) 'True'
+}
+
+Section 'Локальная история серверов' {
+    $journalType = TypeOf ServerJournal
+    $instance = [Reflection.BindingFlags]'Instance,NonPublic,Public'
+    $file = [IO.Path]::Combine($work,'journal.json')
+    $journal = [Activator]::CreateInstance($journalType,$instance,$null,[object[]]@($file),$null)
+    $serverID = Call VpnAppProfile ServerId 'vless://fake@sample.example:443#Name'
+    $record = $journalType.GetMethod('Record',$instance)
+    $save = $journalType.GetMethod('Save',$instance)
+    $read = $journalType.GetMethod('Read',$instance)
+    foreach ($row in @(@(70,80,0),@(71,170,0),@(93,50,0),@(94,-1,0),@(100,-3,0),@(100,70,0),@(100,-2,35))) {
+        $record.Invoke($journal,[object[]]@($serverID,[int]$row[0],[int]$row[1],[double]$row[2]))
+    }
+    $save.Invoke($journal,[object[]]@(100,$null))
+    Check 'ключ и адрес отсутствуют в истории' ((Get-Content $file -Raw) -match 'fake|sample|vless') 'False'
+    $journal = [Activator]::CreateInstance($journalType,$instance,$null,[object[]]@($file),$null)
+    $days = $read.Invoke($journal,@($serverID,100))
+    Check 'оставлены только последние 30 дней' ($days.Day -join ',') '71,93,94,100'
+    $week = Call ServerDay Summary $days 94
+    $month = Call ServerDay Summary $days 71
+    Check 'неделя учитывает только завершённые проверки' $week.Attempts 2
+    Check 'проверка без ответа не влияет на задержку' "$($week.Replies)/$($week.TotalMs)" '1/70'
+    Check 'скачивание учтено отдельно' "$($week.Downloads)/$($week.TotalMbps)" '1/35'
+    Check 'месяц включает первый день окна' $month.Attempts 4
+    $current = [Collections.Generic.HashSet[string]]::new()
+    $save.Invoke($journal,[object[]]@(100,$current))
+    Check 'удалённый сервер удаляется из истории' (Get-Content $file -Raw).Contains($serverID) 'False'
+}
+
 Section 'Список серверов' {
     # порядок: работающие по скорости → «без проверки» (UDP) → не проверены → не работают
     $VS = TypeOf VpnServer
@@ -606,6 +836,44 @@ Section 'Список серверов' {
         if ($null -ne $p[2]) { $pingsDict[$p[1]] = $p[2] }
     }
     function Names($idx) { (@($idx) | ForEach-Object { $servers[$_].Name }) -join ',' }
+    Check 'медиана при выбросе' (Call ConnectionInsights Median ([int[]]@(10,900,20,30))) 25
+    Check 'разрыв разделяет замеры' ((Call ConnectionInsights Jumps ([int[]]@(10,18,-1,125,110))) -join ',') '8,15'
+    Check 'процесс по имени' (Call ConnectionInsights MatchesApp 'steam' 'C:\Steam\Steam.exe' '') 'True'
+    Check 'разные пути к программе' (Call ConnectionInsights MatchesApp 'C:\One\Steam.exe' 'C:\Two\Steam.exe' 'Steam.exe') 'False'
+    $domains = New-Object 'System.Collections.Generic.List[string]'
+    $domains.Add('example.org')
+    Check 'домен включает поддомен' (Call Launcher DomainPlan 'a.example.org' 'selected' $domains) (Call Launcher DomainPlan 'example.org' 'all' $domains)
+    Check 'другой домен с тем же окончанием' ((Call Launcher DomainPlan 'myexample.org' 'selected' $domains) -ne (Call Launcher DomainPlan 'example.org' 'all' $domains)) 'True'
+    $domains.Add('sub.example.org')
+    Check 'предпросмотр оставляет только домен' (Call Launcher PreviewHost 'https://A.SUB.example.org:443/test?private=1#fragment') 'a.sub.example.org'
+    Check 'проверка без протокола' (Call Launcher PreviewHost 'Sub.Example.org:8080/a') 'sub.example.org'
+    Check 'ссылка в параметре не меняет домен' (Call Launcher PreviewHost 'example.org/?url=https://other.org') 'example.org'
+    Check 'сохраняем значимый www' (Call Launcher PreviewHost 'www.ru') 'www.ru'
+    foreach ($suffix in 'ru','su','xn--p1ai') {
+        Check 'прямой маршрут по российской зоне' ((Call Launcher DomainPlan "site.$suffix" 'ru' $domains) -ne (Call Launcher DomainPlan 'other.net' 'ru' $domains)) 'True'
+    }
+    $domains.Add('vpn.ru')
+    Check 'явное правило имеет приоритет над зоной' (Call Launcher DomainPlan 'site.vpn.ru' 'ru' $domains) (Call Launcher DomainPlan 'x.net' 'all' $domains)
+    Check 'предпросмотр IDN' (Call Launcher PreviewHost 'пример.рф') 'xn--e1afmkfd.xn--p1ai'
+    foreach ($badHost in 'https://user@example.org','127.0.0.1','file:///c:/path','invalid input','vless://key@example.org') {
+        Check 'не показывать маршрут для некорректного адреса или ключа' ($null -eq (Call Launcher PreviewHost $badHost)) 'True'
+    }
+    Check 'выбрано самое конкретное доменное правило' ((Call Launcher DomainRule 'a.sub.example.org' 'split' $domains) -like '* · sub.example.org') 'True'
+    Check 'совпадение должно быть по границе домена' ((Call Launcher DomainRule 'myexample.org' 'split' $domains) -notlike '*example.org*') 'True'
+    Check 'при полном туннеле не приписывать маршрут отдельному домену' ((Call Launcher DomainRule 'a.sub.example.org' 'all' $domains) -notlike '*example.org*') 'True'
+    $ht = TypeOf ServerHistory
+    $histories = [Activator]::CreateInstance([Collections.Generic.Dictionary`2].MakeGenericType([string], $ht))
+    $instanceFlags = [Reflection.BindingFlags]'Instance, Public, NonPublic'
+    $sample = [Activator]::CreateInstance($ht, $true)
+    foreach ($ms in @(-1, -1, 150, 150, 150, 150, 150, 150, 150, 150, 150, 150, -3)) {
+        $ht.GetMethod('Record',$instanceFlags).Invoke($sample, [object[]]@([int]$ms))
+    }
+    Check 'история хранит десять подтверждённых проверок' $ht.GetProperty('Successes',$instanceFlags).GetValue($sample) 10
+    $histories.Add($servers[1].Link,$sample)
+    $pingsDict[$servers[1].Link] = 150
+    Check 'стабильный сервер в пределах 40 мс' (Call ServerHistory Choose $servers $pingsDict $histories) 1
+    $pingsDict[$servers[1].Link] = 900
+    Check 'далёкий сервер не вытесняет быстрый' (Call ServerHistory Choose $servers $pingsDict $histories) 4
     Check 'работающие наверх, быстрые первыми' (Names (Call ServerList Visible $servers $pingsDict 1 $false)) 'fast,slow,udp,none,dead'
     Check 'скрыть неработающие' (Names (Call ServerList Visible $servers $pingsDict 1 $true)) 'fast,slow,udp,none'
     Check 'выбранный неработающий виден всегда' (Names (Call ServerList Visible $servers $pingsDict 0 $true)) 'fast,slow,udp,none,dead'
@@ -613,9 +881,66 @@ Section 'Список серверов' {
     Check 'самый быстрый, кроме текущего' (Call ServerList Best $servers $pingsDict 4) '1'
     $onlyUdp = New-Object 'System.Collections.Generic.Dictionary[string,int]'; $onlyUdp['amneziawg://x#udp'] = -2; $onlyUdp['vless://a@d.example.com:443'] = -1
     Check 'никто не ответил, кроме UDP — берём UDP' (Call ServerList Best $servers $onlyUdp (-1)) '2'
+    $pending = New-Object 'System.Collections.Generic.Dictionary[string,int]'
+    $pending[$servers[0].Link] = -3
+    Check 'неподтверждённый сбой не попадает в автовыбор' (Call ServerList Best $servers $pending (-1)) '-1'
+    $policy = [Activator]::CreateInstance((TypeOf Config))
+    $servers[0].Name = 'Hiro | Finland'
+    $servers[1].Name = 'Hiro | Finland'
+    $servers[0].SubscriptionId = 'hiro'
+    $servers[1].SubscriptionId = 'hiro'
+    $policy.VpnAutoSource = 'hiro'
+    $policy.VpnAutoCountries = [Collections.Generic.List[string]]::new()
+    $policy.VpnAutoCountries.Add('FI')
+    Check 'автовыбор разрешает сервер нужной страны и подписки' (Call ServerList Allowed $policy $servers[0]) 'True'
+    $servers[1].SubscriptionId = 'other'
+    Check 'автовыбор отклоняет другую подписку той же страны' (Call ServerList Allowed $policy $servers[1]) 'False'
+    $policy.VpnAutoFallback = $false
+    $pools = @(Call ServerList AutoPools $policy $servers)
+    $policy.VpnServers = $servers
+    $policy.VpnAutoBest = $true
+    Check 'после сбоя проверяем границы у прежнего сервера' (Call ServerList RequiresSelection $policy $servers[1] $false) 'True'
+    Check 'разрешённый сервер после сбоя остаётся выбранным' (Call ServerList RequiresSelection $policy $servers[0] $false) 'False'
+    Check 'новый старт проходит автовыбор' (Call ServerList RequiresSelection $policy $servers[0] $true) 'True'
+    $policy.VpnAutoBest = $false
+    Check 'ручной выбор не меняет сервер' (Call ServerList RequiresSelection $policy $servers[1] $false) 'False'
+    $large = [Activator]::CreateInstance($servers.GetType())
+    for ($i = 0; $i -lt 559; $i++) {
+        $node = [Activator]::CreateInstance(($servers[0].GetType()))
+        $node.Link = 'vless://test@node-' + $i + '.example.org:443'
+        $large.Add($node)
+    }
+    $large.Add($large[0])
+    $history = [Collections.Generic.Dictionary[string,int]]::new()
+    $history[$large[558].Link] = 18
+    $groups = @(Call ServerList RecoveryBatches $large $history)
+    Check '559 профилей без повторных ссылок' (($groups | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum) 559
+    Check 'последний ответивший проверяется первой группой' $groups[0][0].Link $large[558].Link
+    Check 'в группе максимум десять проверок' (($groups | ForEach-Object { $_.Count } | Measure-Object -Maximum).Maximum) 10
+    Check 'последняя группа сохраняет остаток' $groups[-1].Count 9
+    Check 'строгий автовыбор проверяет одну группу' $pools.Count 1
+    Check 'основная группа содержит только разрешённый сервер' $pools[0].Count 1
+    $policy.VpnAutoFallback = $true
+    $pools = @(Call ServerList AutoPools $policy $servers)
+    Check 'при разрешённом резерве две группы' $pools.Count 2
+    Check 'приоритет выбранной подписки' $pools[0][0].SubscriptionId 'hiro'
+    Check 'резерв исключает основной сервер' ($pools[1].Contains($servers[0])) 'False'
+    Check 'другая подписка доступна в резерве' ($pools[1].Contains($servers[1])) 'True'
+    $pending[$servers[0].Link] = -1
+    $pending[$servers[1].Link] = -1
+    Check 'ошибки разных подписок не объединяются' @(Call ServerList FailedCountries $servers $pending).Count 0
+    $servers[1].SubscriptionId = 'hiro'
+    Check 'вся страна не ответила — есть выборка для перепроверки' @(Call ServerList FailedCountries $servers $pending).Count 1
+    $pending[$servers[1].Link] = 45
+    Check 'один ответ исключает массовый сбой' @(Call ServerList FailedCountries $servers $pending).Count 0
+    $servers[1].Name = 'Hiro | Austria'
+    Check 'автовыбор отклоняет другую страну' (Call ServerList Allowed $policy $servers[1]) 'False'
+    $servers[0].Name = 'dead'
+    $servers[1].Name = 'slow'
     Check 'никто не ответил' (Call ServerList Best $servers (New-Object 'System.Collections.Generic.Dictionary[string,int]') (-1)) '-1'
     Check 'замер скорости: выбранный первым, без неработающих и AmneziaWG' (Names (Call ServerList SpeedCandidates $servers $pingsDict 1 5)) 'slow,fast,none'
     Check 'замер скорости: не больше max' (Names (Call ServerList SpeedCandidates $servers $pingsDict 3 2)) 'none,fast'
+    Check 'замер скорости: выбранный проверяется после сбоя замера задержки' (Names (Call ServerList SpeedCandidates $servers $pingsDict 0 2)) 'dead,fast'
 }
 
 Section 'Тестовое ядро: проверка и скорость' {
@@ -802,6 +1127,18 @@ Section 'Не пускать мимо VPN' {
     $scope = Call VpnFirewall AppScope (List $appPath, $appPath, 'Claude.exe', (Join-Path $work 'missing.exe'))
     Check 'защита выбирает только действительные полные пути без дублей' ($scope -join ',') $appPath
     Check 'нет выбранных приложений — область защиты пуста' @(Call VpnFirewall AppScope (List)).Count '0'
+    # Только снимок в памяти тестового процесса. В Windows правила не отправляются.
+    $snapshot = TypeOf 'VpnFirewall+AppliedPolicy'
+    $state = (TypeOf VpnFirewall).GetField('applied',$all)
+    $oldPolicy = $state.GetValue($null)
+    try {
+        $held = [string[]]@($appPath.ToUpperInvariant(),'C:\test\outside.exe')
+        $policy = [Activator]::CreateInstance($snapshot,[object[]]@('sample',[string[]]@($appPath),[uint64]1,$held))
+        $state.SetValue($null,$policy)
+        Check 'ожидание IP считается только в области защиты' (Field VpnFirewall IpHoldCount) 1
+        Check 'путь ожидает IP независимо от регистра' (Call VpnFirewall HeldForIp $appPath) 'True'
+        Check 'у сторонней программы нет отметки об ожидании IP' (Call VpnFirewall HeldForIp 'C:\test\outside.exe') 'False'
+    } finally { $state.SetValue($null,$oldPolicy) }
     $rejected = $false
     try { Call VpnFirewall ApplyScoped $true ([uint64]0) $null }
     catch [ArgumentException] { $rejected = $true }
@@ -1015,6 +1352,27 @@ Section 'Установщик: куда ставить' {
     Copy-Item -LiteralPath $Exe (Join-Path $tmp 'ZapretLauncher.exe') -Force
     $match = $inst.GetMethod('MatchesChannel', $all)
     $testChannel = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $Exe).Path).ProductVersion.EndsWith('-test')
+    Check 'канал установщика совпадает с каналом лаунчера' $inst.GetField('Channel').GetRawConstantValue() (Field Consts TaskName)
+    Check 'установщик создаёт ярлык своего канала' $inst.GetField('ShortcutName').GetRawConstantValue() (Field Consts Shortcut)
+    Check 'версия установщика с учётом канала совпадает с лаунчером' $inst.GetProperty('DisplayVersion').GetValue($null) (Field AppVersion Display)
+    Check 'доступность стабильных обновлений соответствует каналу' (Field AppVersion IsTest) $testChannel
+    $payload = $inst.Assembly.GetManifestResourceStream('ZapretLauncher.exe')
+    try {
+        Check 'установщик содержит проверяемый лаунчер' (Get-FileHash -InputStream $payload -Algorithm SHA256).Hash (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
+    } finally { $payload.Dispose() }
+    $helperStream = $asm.GetManifestResourceStream('ZapretLauncherCmd.exe')
+    $helperBuffer = New-Object IO.MemoryStream
+    try {
+        $helperStream.CopyTo($helperBuffer)
+        $helperAssembly = [Reflection.Assembly]::ReflectionOnlyLoad($helperBuffer.ToArray())
+        $channel = $helperAssembly.GetType('Cmd',$true).GetField('TaskName',$all).GetRawConstantValue()
+        Check 'помощник из ресурса совпадает с версией продукта' $channel $(if ($testChannel) { 'ZapretLauncherTest' } else { 'ZapretLauncher' })
+        Check 'помощник и лаунчер используют одну очередь команд' $channel (Field Consts TaskName)
+    }
+    finally {
+        $helperStream.Dispose()
+        $helperBuffer.Dispose()
+    }
     Check 'установщик сохраняет полный номер версии' ($inst.GetProperty('Version').GetValue($null)) (Field AppVersion Value)
     Check 'версия уже установленного exe сохраняет четвёртую цифру' ($inst.GetMethod('InstalledVersion').Invoke($null, [object[]]@([string]$tmp))) (Field AppVersion Value)
     Check 'файловая версия установщика совпадает с версией лаунчера' ([Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $Setup).Path).FileVersion) ([Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $Exe).Path).FileVersion)
@@ -1052,6 +1410,9 @@ Section 'Надёжность и защита' {
 
     # удаление стирает только свои файлы — и знает их все
     $own = @(Field Uninstaller OwnFiles) + @(Field Uninstaller OwnDirs)
+    Check 'удаление убирает замеры VPN' ($own -contains 'vpn-measurements.json') 'True'
+    Check 'удаление убирает историю VPN' ($own -contains 'vpn-history.json') 'True'
+    Check 'удаление убирает предыдущую копию установщика' ($own -contains 'ZapretLauncher.exe.setup-prev') 'True'
     $mine = @((Field Paths Config), (Field Paths Log), (Field Paths History), (Field Paths HostsCache), (Field Paths HostsBackup), (Field Paths Zapret),
               (Field Paths Backup), (Field Paths Temp), (Field Paths TgDir), (Field Vpn Dir), (Field SitePresets Cache), (Field SelfUpdate PrevFile), (Field TaskbarMenu Helper)) |
             ForEach-Object { Split-Path $_ -Leaf }
@@ -1389,6 +1750,44 @@ Section 'Исправления аудита: файлы, импорт и отк
     Check 'живое ядро без адаптера — ошибка подключения' $started.IsFaulted 'True'
     Check 'ядро без адаптера остановлено после таймаута' $process.HasExited 'True'
     $process.Dispose()
+    $owned = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{FileName=(Field Vpn Exe);Arguments='run';UseShellExecute=$false;CreateNoWindow=$true}))
+    try {
+        Call Vpn StopProcesses ([Diagnostics.Process[]]@($owned)) 3000
+        Check 'тестовый процесс действительно остановлен' $owned.HasExited 'True'
+    } finally { if (!$owned.HasExited) { $owned.Kill() }; $owned.Dispose() }
+    [IO.File]::WriteAllText((Join-Path $vpnDir 'version.txt'), '1.0.0')
+    $probes = [Activator]::CreateInstance([Collections.Generic.List`1].MakeGenericType((TypeOf VpnServer)))
+    $node = [Activator]::CreateInstance((TypeOf VpnServer))
+    $node.Link = 'vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=tls'
+    $probes.Add($node)
+    $delays = (Call Vpn Delays $probes).GetAwaiter().GetResult()
+    Check 'сбой тестового ядра не выдаёт задержку VPN' $delays[0] (Field ServerList Unconfirmed)
+    Check 'после ошибки тестовое ядро остановлено' (Field Vpn testCores).Count 0
+    [IO.File]::Copy((Field Vpn Exe), (Field Vpn XrayExe), $true)
+    [IO.File]::WriteAllText((Join-Path $vpnDir 'xray-version.txt'), '1.0.0')
+    $node.Link = 'vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=tls&type=xhttp&path=%2Fprobe'
+    [void][IO.Directory]::CreateDirectory((Join-Path $vpnDir 'speed.json'))
+    $failedSpeed = Call Vpn Speeds $probes 1 $null 1
+    try { $failedSpeed.GetAwaiter().GetResult() | Out-Null } catch { }
+    Check 'отказ записи speed.json прерывает запуск замера' $failedSpeed.IsFaulted 'True'
+    Check 'подготовка замера успела запустить Xray' (Test-Path (Join-Path $vpnDir 'xray-test-0.json')) 'True'
+    Check 'после сбоя подготовки замера не осталось процессов' (Field Vpn testCores).Count 0
+    $stop = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{FileName=(Field Vpn Exe);Arguments='run';UseShellExecute=$false;CreateNoWindow=$true}))
+    try {
+        $ready = (Call Vpn WaitTestCore $stop 0 'offline').GetAwaiter().GetResult()
+        Check 'живое ядро без ответа API не готово' $ready 'False'
+    } finally { if (!$stop.HasExited) { $stop.Kill() }; $stop.Dispose() }
+}
+
+Section 'Очередь команд' {
+    $q = Join-Path $work 'commands'
+    [void][IO.Directory]::CreateDirectory($q)
+    $a = 'command-0000000000000000001-' + ('a' * 32) + '.txt'
+    $b = 'command-0000000000000000002-' + ('b' * 32) + '.txt'
+    foreach ($item in @($b,'command.txt',$a,'command-other.txt',($b+'.tmp'))) {
+        [IO.File]::WriteAllText((Join-Path $q $item), 'stop')
+    }
+    Check 'меню читает старый формат и две команды по очереди' ((Call Launcher PendingCommands $q | ForEach-Object { Split-Path $_ -Leaf }) -join ',') ("command.txt,$a,$b")
 }
 
 Section 'Единое исправление соединения' {

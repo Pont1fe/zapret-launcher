@@ -94,12 +94,14 @@ namespace ZapretLauncher
             Slide(F<Ellipse>("FlyKnob"), running ? 22 : 0, d);
             // переключатель VPN
             VpnServer vs = CurrentServer;
-            F<FrameworkElement>("FlyVpn").Visibility = vs != null ? Visibility.Visible : Visibility.Collapsed;
-            if (vs != null)
+            var vpn = VpnState();
+            F<FrameworkElement>("FlyVpn").Visibility = vs != null || vpn.On ? Visibility.Visible : Visibility.Collapsed;
+            if (vs != null || vpn.On)
             {
-                F<TextBlock>("FlyVpnText").Text = vpnRunning ? "VPN · " + Vpn.DisplayName(vs.Name) : cfg.VpnOn ? T("VPN подключается…") : T("VPN выключен");
-                Fade(F<UIElement>("FlyVpnTrackOn"), vpnRunning ? 1 : 0, d);
-                Slide(F<Ellipse>("FlyVpnKnob"), vpnRunning ? 18 : 0, d);
+                F<TextBlock>("FlyVpnText").Text = vpn.Verified && vs != null ? "VPN · " + ServerTitle(vs) : vpn.Title;
+                F<Grid>("FlyVpn").ToolTip = vpn.Action;
+                Fade(F<UIElement>("FlyVpnTrackOn"), vpn.On ? 1 : 0, d);
+                Slide(F<Ellipse>("FlyVpnKnob"), vpn.On ? 18 : 0, d);
             }
             UniformGrid sites = F<UniformGrid>("FlySites");
             sites.Children.Clear();
@@ -143,12 +145,13 @@ namespace ZapretLauncher
             if (exiting) return;
             bool running = Zapret.Running;
             string state = TrayState(running);
-            string iconKey = state + (vpnRunning ? "-vpn" : "");
+            var vpn = VpnState();
+            string iconKey = state + (vpn.Verified ? "-vpn" : "");
             if (iconKey != trayState)
             {
                 trayState = iconKey;
                 tray.Icon = trayIcons[iconKey];
-                SetTaskbarBadge(state, vpnRunning);
+                SetTaskbarBadge(state, vpn.Verified);
                 window.Icon = windowIcons[state];
                 E<Image>("TitleIcon").Source = imageIcons[state];
                 if (flyout != null) F<Image>("FlyIcon").Source = imageIcons[state];
@@ -163,7 +166,7 @@ namespace ZapretLauncher
                 ? "Zapret: " + T(state == "error" ? "сайты не открываются" : "работает") + " · " + T(Zapret.Title(cfg.Strategy))
                 : pausedByVpn ? "Zapret: " + T("пауза (VPN)")
                 : state == "error" ? "Zapret: " + T("ошибка — обход не работает") : "Zapret: " + T("остановлен");
-            if (vpnRunning) trayText += " · VPN";
+            if (vpn.On) trayText += " · " + (vpn.Verified ? "VPN" : vpn.Title);
             tray.Text = trayText.Length > 63 ? trayText.Substring(0, 63) : trayText;
         }
 
@@ -263,7 +266,7 @@ namespace ZapretLauncher
             if (cfg.VpnServers.Count > 1)
             {
                 Forms.ToolStripMenuItem best = new Forms.ToolStripMenuItem(T("Выбрать самый быстрый"));
-                best.Enabled = !vpnPinging && !busy;
+                best.Enabled = !vpnPinging && !vpnSpeedTesting && !busy;
                 best.Click += async delegate
                 {
                     await SelectBestServer();
@@ -277,7 +280,7 @@ namespace ZapretLauncher
                 VpnServer s = cfg.VpnServers[i];
                 int? ms = PingOf(s);
                 string ping = !ms.HasValue ? "" : ms.Value >= 0 ? "  ·  " + ms.Value + " " + T("мс") : ms.Value == -1 ? "  ·  " + T("не отвечает") : "";
-                Forms.ToolStripMenuItem item = new Forms.ToolStripMenuItem(Vpn.DisplayName(s.Name) + ping);
+                Forms.ToolStripMenuItem item = new Forms.ToolStripMenuItem(ServerTitle(s).Replace("&", "&&") + ping);
                 item.Checked = i == cfg.VpnSelected;
                 int index = i;
                 item.Click += async delegate
@@ -291,14 +294,11 @@ namespace ZapretLauncher
             foreach (string[] m in new[] { new[] { "split", "Только выбранное" }, new[] { "ru", "Россия напрямую" }, new[] { "all", "Весь трафик" } })
             {
                 Forms.ToolStripMenuItem item = new Forms.ToolStripMenuItem(T(m[1]));
-                item.Checked = cfg.VpnMode == m[0];
+                item.Checked = RouteEditMode == m[0];
                 string mode = m[0];
                 item.Click += async delegate
                 {
-                    if (cfg.VpnMode == mode) return;
-                    cfg.VpnMode = mode;
-                    Log.Write("VPN: режим из меню значка — " + VpnInfo.ModeName(mode));
-                    await ApplyVpnChanges();
+                    await EditRouteMode(mode);
                 };
                 miVpnMode.DropDownItems.Add(item);
             }

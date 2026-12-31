@@ -20,6 +20,9 @@ namespace ZapretLauncher
         public string Name;
         public bool Ok;
         public int Ms;          // время HTTPS-запроса (DNS + TCP + TLS + ответ) через обход
+        internal int StatusCode;
+        // HTTP-ошибка подтверждает достижимость сервера для сторожа, но не доступность страницы.
+        internal bool Available { get { return Ok && StatusCode < 400; } }
         public DateTime CheckedAt;
         public int TcpMs = -1;  // время TCP-соединения — «пинг» до сервера; -1 — не удалось
     }
@@ -61,8 +64,8 @@ namespace ZapretLauncher
 
         static async Task<List<SiteResult>> Run(List<KeyValuePair<string, string>> targets, int timeoutSec, CancellationToken cancellation = default(CancellationToken))
         {
-            HttpClientHandler handler = new HttpClientHandler();
-            handler.AllowAutoRedirect = false;
+            // Проверяем сетевой маршрут Windows, чтобы системный HTTP-прокси не исказил результат.
+            HttpClientHandler handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false };
             using (HttpClient client = new HttpClient(handler))
             {
                 client.Timeout = TimeSpan.FromSeconds(timeoutSec);
@@ -74,11 +77,16 @@ namespace ZapretLauncher
                 SiteResult[] controls = all.Where(r => r.Name == Control).ToArray();
                 if (controls.Length > 0)
                 {
-                    SiteResult c = controls.FirstOrDefault(r => r.Ok) ?? controls[0];
+                    SiteResult c = BestControl(controls);
                     results.Add(c);
                 }
                 return results;
             }
+        }
+
+        internal static SiteResult BestControl(SiteResult[] controls)
+        {
+            return controls.FirstOrDefault(r => r.Available) ?? controls.FirstOrDefault(r => r.Ok) ?? controls[0];
         }
 
         static async Task<SiteResult> One(HttpClient client, string name, string url, CancellationToken cancellation = default(CancellationToken))
@@ -89,7 +97,7 @@ namespace ZapretLauncher
             Stopwatch sw = Stopwatch.StartNew();
             try
             {
-                using (HttpResponseMessage resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellation)) { }
+                using (HttpResponseMessage resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellation)) { r.StatusCode = (int)resp.StatusCode; }
                 r.Ok = true;
                 r.Ms = (int)sw.ElapsedMilliseconds;
             }

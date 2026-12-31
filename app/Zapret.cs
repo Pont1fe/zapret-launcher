@@ -229,7 +229,11 @@ namespace ZapretLauncher
             d = Regex.Replace(d, @"[/?#].*$", "");
             d = Regex.Replace(d, @":\d+$", "");
             d = Regex.Replace(d, @"^\*\.", "");
-            d = Regex.Replace(d, @"^www\.", "");
+            return ValidateDomain(Regex.Replace(d, @"^www\.", ""));
+        }
+
+        internal static string ValidateDomain(string d)
+        {
             d = d.TrimEnd('.');
             if (d.Length == 0) return null;
             try { d = new IdnMapping().GetAscii(d); } catch { return null; }

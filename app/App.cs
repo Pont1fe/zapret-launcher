@@ -23,7 +23,7 @@ namespace ZapretLauncher
     static class AppVersion
     {
         internal static bool IsTest { get { return Display != Value; } }
-        public const string Value = "4.1.4";
+        public const string Value = "4.4.0";
 #if TEST_BUILD
         public const string Display = Value + "-test";
 #else
@@ -230,6 +230,7 @@ namespace ZapretLauncher
         // Всё, что лаунчер создаёт в своей папке (Paths, Vpn.Dir, загрузки ядер, SelfUpdate, TaskbarMenu)
         public static readonly string[] OwnDirs = { "zapret", "zapret.old", "zapret.old.previous", "zapret.swap", "temp", "vpn", "tgproxy", "vpn-download", "xray-download", "awg-download" };
         public static readonly string[] OwnFiles = {
+            "ZapretLauncher.exe.setup-prev", "vpn-measurements.json", "vpn-history.json",
             "ZapretLauncher.exe", "ZapretLauncher.exe.old", "ZapretLauncher.exe.new", "ZapretLauncher.prev.exe", "ZapretLauncherCmd.exe",
             "launcher.json", "launcher.json.tmp", "launcher.json.broken", "launcher.log", "launcher.log.1", "history.txt", "hosts.backup",
             "site-presets.json", "telegram-hosts.txt", "command.txt", "autostart-task.xml", "crash.txt", "crash.old.txt", "wallpaper.img" };

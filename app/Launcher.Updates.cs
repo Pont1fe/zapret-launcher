@@ -93,6 +93,33 @@ namespace ZapretLauncher
                     "Меню на значке в панели задач работает, даже если лаунчер запущен от другой учётной записи",
                     "В журнале видно, сколько серверов подписки пропущено и почему",
                 } },
+            { "4.4.0", new[]
+                {
+                    "Главная с живым фоном и роботом, который реагирует на обрыв VPN",
+                    "Отдельные графики общей скорости сети и скорости VPN",
+                    "Правила приложений на главной и индикация паузы трафика",
+                    "Быстрая смена акцента и отключение анимаций",
+                } },
+            { "4.3.0", new[]
+                {
+                    "Статус VPN и подтверждение снятия защиты при отключении",
+                    "Маршруты приложений и причины паузы на главной",
+                    "Выбор сервера по отклику или измеренной скорости",
+                    "Проверка правил сайта без подключения к нему",
+                    "Фоновая проверка версий без блокировки управления",
+                } },
+            { "4.2.0", new[]
+                {
+                    "Профили подключения и настройка блоков главной страницы",
+                    "Пробное переключение на две минуты с возвратом настроек",
+                    "Блокировка программ до проверки внешнего IP и защита подписок от массового удаления серверов",
+                    "Свои имена серверов и история отклика и скорости за 7 и 30 дней",
+                    "Диагностика ошибок сайтов и маршрута UDP для Discord"
+                } },
+            { "4.1.5", new[]
+                {
+                    "Задержка серверов появляется в открытом списке, результаты проверки видны рядом с кнопками",
+                } },
             { "4.1.4", new[]
                 {
                     "Стратегии Flowseal 2.0 запускаются без отдельного окна консоли",
@@ -288,10 +315,59 @@ namespace ZapretLauncher
             vpnRunning = false;
         }
 
-        async Task CheckUpdates(bool quiet, bool allowAuto)
+        // Получение метаданных ничего не устанавливает и не захватывает busy.
+        sealed class UpdateCatalog
         {
-            await UpdateSitePresets(quiet);   // первым: файл с raw.githubusercontent.com, лимиты GitHub API на него не действуют
-            latest = await Util.LatestRelease(Consts.ZapretRepo, n => n.EndsWith(".zip"));
+            public string Presets, Repository, TelegramHosts;
+            public Release Bypass, SingBox, Xray, Amnezia, Proxy, Launcher;
+        }
+
+        int updateGeneration;
+        bool scanningUpdates;
+
+        bool CanApplyUpdates()
+        {
+            return !busy && !quitting && !exiting && !picking && !applyingPreset && !vpnConfirming &&
+                !vpnPinging && !vpnSpeedTesting && subscriptionDownloads.Count == 0 &&
+                vpnTrialPath == null && cfg.TrialBackup == null && !VpnSwitching;
+        }
+
+        async Task<Release> ReadRelease(int generation, string name, Func<Task<Release>> read)
+        {
+            if (generation != updateGeneration || quitting || exiting) return null;
+            try { return await read(); }
+            catch (Exception e) { Log.Write(name + ": не удалось проверить обновление: " + e.Message); return null; }
+        }
+
+        async Task<UpdateCatalog> ReadCatalog(int generation, bool auto)
+        {
+            var data = new UpdateCatalog { Repository = cfg.LauncherRepo };
+            try { data.Presets = await Util.GetString(SitePresets.Url + "?t=" + DateTime.Now.Ticks, 10); }
+            catch (Exception e) { Log.Write("Готовые наборы: не удалось скачать: " + e.Message); }
+            if (generation != updateGeneration || quitting || exiting) return null;
+            data.Bypass = await ReadRelease(generation, "zapret", () => Util.LatestRelease(Consts.ZapretRepo, n => n.EndsWith(".zip")));
+            if (Vpn.Version != null) data.SingBox = await ReadRelease(generation, "sing-box", Vpn.Latest);
+            if (auto && cfg.AutoUpdate && Vpn.XrayVersion != null) data.Xray = await ReadRelease(generation, "Xray", Vpn.XrayLatest);
+            if (Awg.Version != null) data.Amnezia = await ReadRelease(generation, "AmneziaWG", Awg.Latest);
+            if (cfg.Telegram && generation == updateGeneration && !quitting && !exiting)
+            {
+                try { data.TelegramHosts = await Util.GetString(Consts.HostsUrl + "?t=" + DateTime.Now.Ticks, 10); }
+                catch (Exception e) { Log.Write("Не удалось скачать адреса Telegram: " + e.Message); }
+                if (Telegram.ProxyVersion != null) data.Proxy = await ReadRelease(generation, "Telegram", Telegram.LatestProxy);
+            }
+            if (!AppVersion.IsTest) data.Launcher = await ReadRelease(generation, "Launcher", () => SelfUpdate.Latest(data.Repository));
+            return generation == updateGeneration && !quitting && !exiting ? data : null;
+        }
+
+        async Task CheckUpdates()
+        {
+            var data = await ReadCatalog(++updateGeneration, false);
+            if (data != null) await ApplyCatalog(data, false);
+        }
+
+        async Task ApplyBypassRelease(Release release, bool allowAuto)
+        {
+            latest = release;
             lastCheck = DateTime.Now;
             string local = Zapret.LocalVersion;
             if (Util.TestNewer(latest.Version, local))
@@ -308,20 +384,29 @@ namespace ZapretLauncher
                     Notify("zapret обновлён до версии " + latest.Version);
                     if (okBeforeUpdate.HasValue && Zapret.Running) { updatedFrom = local; siteCheckDue = DateTime.Now.AddSeconds(15); }
                 }
-                else if (!skipped || !quiet)
-                    Notify("Доступна новая версия zapret: " + latest.Version + (skipped ? " (пропущена после отката)" : ""), new[] { "Обновить", "update" });
+                else if (!skipped)
+                    Notify("Доступна новая версия zapret: " + latest.Version, new[] { "Обновить", "update" });
             }
-            else if (!quiet) Log.Write("zapret: установлена последняя версия (" + local + ")");
+            else if (!allowAuto) Log.Write("zapret: установлена последняя версия (" + local + ")");
+        }
 
+        async Task ApplyCatalog(UpdateCatalog data, bool allowAuto)
+        {
+            bool quiet = allowAuto;
+            if (data.Presets != null) await UpdateSitePresets(quiet, data.Presets);
+            if (quitting || exiting) return;
+            if (data.Bypass != null) await ApplyBypassRelease(data.Bypass, allowAuto);
+            if (quitting || exiting) return;
             if (allowAuto && cfg.AutoUpdate) await AutoUpdateIpset();
+            if (quitting || exiting) return;
 
             // ядро VPN — только если оно уже установлено (то есть VPN хоть раз включали)
             string sbLocal = Vpn.Version;
-            if (sbLocal != null)
+            if (sbLocal != null && data.SingBox != null)
             {
                 try
                 {
-                    Release sb = await Vpn.Latest();
+                    Release sb = data.SingBox;
                     if (Util.TestNewer(sb.Version, sbLocal) && allowAuto && cfg.AutoUpdate)
                     {
                         bool wasOn = vpnRunning && !AwgDirect;   // туннелю AmneziaWG «весь трафик» обновление sing-box не мешает
@@ -333,12 +418,13 @@ namespace ZapretLauncher
                 catch (Exception e) { Log.Write("Ядро VPN: не удалось проверить или применить обновление: " + e.Message); }
             }
             // Xray — только если уже скачан (был сервер с транспортом xhttp)
+            if (quitting || exiting) return;
             string xrLocal = Vpn.XrayVersion;
-            if (xrLocal != null && allowAuto && cfg.AutoUpdate)
+            if (xrLocal != null && data.Xray != null && allowAuto && cfg.AutoUpdate)
             {
                 try
                 {
-                    Release xr = await Vpn.XrayLatest();
+                    Release xr = data.Xray;
                     if (Util.TestNewer(xr.Version.TrimStart('v'), xrLocal))
                     {
                         bool wasOn = vpnRunning && CurrentServer != null && Vpn.NeedsXray(CurrentServer.Link);
@@ -349,12 +435,13 @@ namespace ZapretLauncher
             }
             // AmneziaWG — только если уже скачан (был сервер AmneziaWG). Пока туннель работает, его файлы заняты:
             // VPN на время обновления выключается и сразу включается снова
+            if (quitting || exiting) return;
             string awgLocal = Awg.Version;
-            if (awgLocal != null)
+            if (awgLocal != null && data.Amnezia != null)
             {
                 try
                 {
-                    Release awg = await Awg.Latest();
+                    Release awg = data.Amnezia;
                     if (Util.TestNewer(awg.Version, awgLocal) && allowAuto && cfg.AutoUpdate)
                     {
                         bool wasOn = vpnRunning && CurrentServer != null && Awg.IsAwg(CurrentServer.Link);
@@ -366,16 +453,24 @@ namespace ZapretLauncher
                 catch (Exception e) { Log.Write("Ядро AmneziaWG: не удалось обновить: " + e.Message); }
             }
 
+            if (quitting || exiting) return;
             if (cfg.Telegram)
             {
-                try { await Telegram.UpdateHostsCache(); Telegram.SetHosts(true); }
+                try
+                {
+                    if (data.TelegramHosts != null)
+                    {
+                        Telegram.UpdateHostsCache(data.TelegramHosts);
+                        Telegram.SetHosts(true);
+                    }
+                }
                 catch (Exception e) { Log.Write("Не удалось обновить адреса Telegram: " + e.Message); }
                 string tgLocal = Telegram.ProxyVersion;
-                if (tgLocal != null)
+                if (tgLocal != null && data.Proxy != null)
                 {
                     try
                     {
-                        Release tg = await Telegram.LatestProxy();
+                        Release tg = data.Proxy;
                         if (Util.TestNewer(tg.Version, tgLocal))
                         {
                             if (allowAuto && cfg.AutoUpdate) { await Telegram.InstallProxy(tg); Notify("tg-ws-proxy обновлён до версии " + tg.Version); }
@@ -387,16 +482,14 @@ namespace ZapretLauncher
                 }
             }
 
-            await CheckLauncherUpdate(quiet, allowAuto && cfg.AutoUpdate);
+            if (!quitting && !exiting && data.Launcher != null && cfg.LauncherRepo == data.Repository)
+                await CheckLauncherUpdate(quiet, allowAuto && cfg.AutoUpdate, data.Launcher);
         }
 
         // Готовые наборы сайтов из репозитория (SitePresets.Parse — что в файле и как он проверяется). Если в набор, который у пользователя
         // включён, добавили домены или программы, они дописываются в его списки: в «Обходить» (тогда обход перезапускается) и в маршруты VPN
-        async Task UpdateSitePresets(bool quiet)
+        async Task UpdateSitePresets(bool quiet, string text)
         {
-            string text;
-            try { text = await Util.GetString(SitePresets.Url + "?t=" + DateTime.Now.Ticks, 10); }
-            catch (Exception e) { if (!quiet) Log.Write("Готовые наборы: не удалось скачать: " + e.Message); return; }
             string cached = null;
             try { if (File.Exists(SitePresets.Cache)) cached = File.ReadAllText(SitePresets.Cache, System.Text.Encoding.UTF8); } catch { }
             if (text == cached && SitePresets.Updated != null) { if (!quiet) Log.Write("Готовые наборы: без изменений"); return; }
@@ -421,12 +514,12 @@ namespace ZapretLauncher
                     restart = true;
                 }
             }
-            List<string> vpnDomains = SitePresets.Additions(old, f.Sets, cfg.VpnDomains, cfg.VpnDomains, false);
-            List<string> vpnApps = SitePresets.Additions(old, f.Sets, cfg.VpnDomains, cfg.VpnApps, true);
+            List<string> vpnDomains = SitePresets.Additions(old, f.Sets, RouteEditDomains, RouteEditDomains, false);
+            List<string> vpnApps = SitePresets.Additions(old, f.Sets, RouteEditDomains, RouteEditApps, true);
             if (vpnDomains.Count + vpnApps.Count > 0)
             {
-                cfg.VpnDomains.AddRange(vpnDomains);
-                cfg.VpnApps.AddRange(vpnApps);
+                RouteEditDomains.AddRange(vpnDomains);
+                RouteEditApps.AddRange(vpnApps);
                 Log.Write("Готовые наборы обновлены — добавлено в маршруты VPN: " + string.Join(", ", vpnDomains.Concat(vpnApps)));
             }
             if (!restart && vpnDomains.Count + vpnApps.Count == 0) Log.Write("Готовые наборы сайтов обновлены" + (f.Updated != null ? " (" + f.Updated + ")" : ""));
@@ -434,7 +527,7 @@ namespace ZapretLauncher
             RefreshVpnUi();
             AutoBackup();
             if (restart) await RestartIfRunning();
-            if (vpnDomains.Count + vpnApps.Count > 0) await ApplyVpnChanges();
+            if (vpnDomains.Count + vpnApps.Count > 0) await SaveRouteEdit();
         }
 
         // Список IP-адресов для IPSet — раз в неделю вместе с проверкой обновлений. Если он изменился и используется,
@@ -455,12 +548,12 @@ namespace ZapretLauncher
             if (changed && mode == "loaded" && Zapret.Running && !pausedByVpn) await StartBypass(false);
         }
 
-        async Task CheckLauncherUpdate(bool quiet, bool install)
+        async Task CheckLauncherUpdate(bool quiet, bool install, Release release)
         {
             if (AppVersion.IsTest) return;
             try
             {
-                launcherLatest = await SelfUpdate.Latest(cfg.LauncherRepo);
+                launcherLatest = release;
                 if (!Util.TestNewer(launcherLatest.Version, Consts.Version))
                 {
                     if (!quiet) Log.Write("Лаунчер: установлена последняя версия (" + Consts.Version + ")");
@@ -468,9 +561,9 @@ namespace ZapretLauncher
                 }
                 if (!install) { Notify("Доступна новая версия лаунчера: " + launcherLatest.Version, new[] { "Обновить лаунчер", "launcher-update" }); return; }
                 await SelfUpdate.Apply(launcherLatest);
-                Restart();
+                if (!quitting && !exiting) Restart();
             }
-            catch (Exception e) { if (!quiet) Log.Write("Лаунчер: не удалось проверить обновления (" + cfg.LauncherRepo + "): " + e.Message); }
+            catch (Exception e) { Log.Write("Лаунчер: не удалось применить обновление: " + e.Message); }
         }
 
         Task UpdateLauncherUi(bool ask)
@@ -478,6 +571,7 @@ namespace ZapretLauncher
             return RunBusy(async () =>
             {
                 if (AppVersion.IsTest) { Ask("Стабильные обновления недоступны в тестовой сборке."); return; }
+                updateGeneration++;
                 launcherLatest = await SelfUpdate.Latest(cfg.LauncherRepo);
                 if (!Util.TestNewer(launcherLatest.Version, Consts.Version))
                 {
@@ -487,18 +581,29 @@ namespace ZapretLauncher
                 if (ask && Dialog.Show(window, T("Доступна версия") + " " + launcherLatest.Version + ". " + T("Обновить лаунчер сейчас? Обход продолжит работать."),
                     "Zapret Launcher", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
                 await SelfUpdate.Apply(launcherLatest);
-                Restart();
+                if (!quitting && !exiting) Restart();
             }, "Проверка…");
         }
 
-        // Фоновые обновления — под флагом busy, чтобы сторож не перезапускал обход посреди установки
+        // Если пользователь начал другую операцию, отложим установку до следующей проверки.
         async Task<bool> BackgroundUpdate()
         {
-            if (busy || vpnTrialPath != null) return false;
-            busy = true;
-            try { await CheckUpdates(true, true); return true; }
+            if (scanningUpdates || !CanApplyUpdates()) return false;
+            scanningUpdates = true;
+            try
+            {
+                var data = await ReadCatalog(++updateGeneration, true);
+                if (data == null || !CanApplyUpdates()) return false;
+                busy = true;
+                try { await ApplyCatalog(data, true); return data.Bypass != null; }
+                finally
+                {
+                    busy = false;
+                    if (!quitting && !exiting) { UpdateUi(); RunPendingRestarts(); }
+                }
+            }
             catch (Exception e) { Log.Write("Не удалось проверить обновления: " + e.Message); return false; }
-            finally { busy = false; UpdateUi(); RunPendingRestarts(); }   // например, наборы сайтов обновились — обход и VPN перечитают списки
+            finally { scanningUpdates = false; }
         }
 
         void Restart(bool saveSettings = true)

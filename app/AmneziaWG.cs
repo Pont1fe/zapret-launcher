@@ -130,7 +130,12 @@ namespace ZapretLauncher
         static ServiceControllerStatus? Status(string tunnel)
         {
             try { using (ServiceController sc = new ServiceController(ServiceName(tunnel))) return sc.Status; }
-            catch { return null; }   // службы нет
+            catch (InvalidOperationException e)
+            {
+                var cause = e.InnerException as System.ComponentModel.Win32Exception;
+                if (cause == null || cause.NativeErrorCode != 1060) throw;
+                return null; // Windows: служба не установлена
+            }
         }
 
         // Туннель «весь трафик» работает (тогда sing-box не нужен)
@@ -264,6 +269,7 @@ namespace ZapretLauncher
                     await RunAsync("sc.exe", "delete \"" + ServiceName(tunnel) + "\"", 15000);
                 }
                 for (int i = 0; i < 40 && Status(tunnel) != null; i++) await Task.Delay(250);   // служба удаляется не мгновенно
+                if (Status(tunnel) != null) throw new System.TimeoutException("Служба AmneziaWG всё ещё активна: " + tunnel);
                 DeleteConf(tunnel);
             }
         }

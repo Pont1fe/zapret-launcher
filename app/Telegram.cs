@@ -130,9 +130,8 @@ namespace ZapretLauncher
         }
 
         // Свежие адреса Telegram из репозитория zapret
-        public static async Task UpdateHostsCache()
+        public static void UpdateHostsCache(string content)
         {
-            string content = await Util.GetString(Consts.HostsUrl + "?t=" + DateTime.Now.Ticks, 10);
             string[] lines = content.Split('\n').Select(l => l.Trim())
                 .Where(l => Regex.IsMatch(l, @"^[0-9a-fA-F:.]+\s+\S+$") && Regex.IsMatch(l, @"telegram|telesco\.pe|tg\.dev|\st\.me$")).ToArray();
             if (lines.Length > 0) Util.WriteLines(Paths.HostsCache, lines);

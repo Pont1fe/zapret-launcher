@@ -28,6 +28,8 @@ $directLog = Join-Path $work 'direct.log'
 $tunnelLog = Join-Path $work 'tunnel.log'
 $firewall = $assembly.GetType('ZapretLauncher.VpnFirewall', $true)
 $apply = $firewall.GetMethod('ApplyScoped')
+$holds = $firewall.GetMethod('ApplyWithHolds', [Reflection.BindingFlags]'Static,NonPublic,Public')
+if (!$holds) { throw 'Per-app hold API missing.' }
 $luid = $firewall.GetMethod('TunnelLuid')
 $policyApplied = $false
 
@@ -189,16 +191,47 @@ try {
     $firstId = $luid.Invoke($null, $null)
     $policyApplied = $true
     $apply.Invoke($null, [object[]]@($true, $firstId, [string[]]@($protected)))
-    $sessions = foreach ($address in $targets) {
-        foreach ($protocol in 'tcp', 'udp') { Check-Traffic $protected $address $protocol $tunnelLog }
-        $token = [guid]::NewGuid().ToString('N')
-        $ready = Join-Path $work "$token.ready"
-        $signal = Join-Path $work "$token.send"
-        $held = Start-TestProcess $protected @($address, $peerPort, 'hold', $token, $ready, $signal, "$token-after")
-        Wait-For "$address established TCP" { (Test-Path $ready) -and !$held.HasExited }
-        if ((Get-Content $tunnelLog) -notcontains $token) { throw "$address held TCP did not use the tunnel." }
-        @{ address = $address; process = $held; signal = $signal; token = "$token-after" }
+    function Start-EstablishedFlows {
+        foreach ($address in $targets) {
+            foreach ($protocol in 'tcp', 'udp') { Check-Traffic $protected $address $protocol $tunnelLog }
+            $token = [guid]::NewGuid().ToString('N')
+            $ready = Join-Path $work "$token.ready"
+            $signal = Join-Path $work "$token.send"
+            $held = Start-TestProcess $protected @($address, $peerPort, 'hold', $token, $ready, $signal, "$token-after")
+            Wait-For "$address established TCP" { (Test-Path $ready) -and !$held.HasExited }
+            if ((Get-Content $tunnelLog) -notcontains $token) { throw "$address held TCP did not use the tunnel." }
+            @{ address = $address; process = $held; signal = $signal; token = "$token-after" }
+        }
     }
+
+    # Both programs are protected. A pending IP check must affect only one.
+    $scope42 = [string[]]@($protected, $ordinary)
+    $open42 = @(Start-EstablishedFlows)
+    $holds.Invoke($null, [object[]]@($true, $firstId, $scope42, [string[]]@($protected)))
+    foreach ($session in $open42) { New-Item -ItemType File -Path $session.signal | Out-Null }
+    foreach ($session in $open42) {
+        if (!$session.process.WaitForExit(5000) -or $session.process.ExitCode -ne 1 -or
+            ((Get-Content $directLog,$tunnelLog) -contains $session.token)) {
+            throw "$($session.address) already-open TCP sent data during the IP hold or the probe did not complete."
+        }
+        Write-Host "$($session.address) held TCP stopped during the IP hold."
+    }
+    foreach ($address in $targets) {
+        foreach ($protocol in 'tcp', 'udp') {
+            Check-Traffic $protected $address $protocol ''
+            Check-Traffic $ordinary $address $protocol $tunnelLog
+        }
+    }
+    $holds.Invoke($null, [object[]]@($true, $firstId, $scope42, [string[]]@()))
+    foreach ($address in $targets) {
+        foreach ($protocol in 'tcp', 'udp') { Check-Traffic $protected $address $protocol $tunnelLog }
+    }
+    $holds.Invoke($null, [object[]]@($true, $firstId, $scope42, [string[]]@($protected)))
+    foreach ($address in $targets) {
+        foreach ($protocol in 'tcp', 'udp') { Check-Traffic $protected $address $protocol '' }
+    }
+    $apply.Invoke($null, [object[]]@($true, $firstId, [string[]]@($protected)))
+    $sessions = @(Start-EstablishedFlows)
 
     Stop-TestProcess $tunnel
     Wait-For 'crashed VPN to disappear' { $luid.Invoke($null, $null) -eq 0 }

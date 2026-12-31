@@ -46,17 +46,16 @@ namespace ZapretLauncher
 
         void ShowSettingsGroup(string group)
         {
-            double from = Array.IndexOf(SettingsGroups, group) >= Array.IndexOf(SettingsGroups, settingsGroup) ? 24 : -24;
+            double from = Array.IndexOf(SettingsGroups, group) >= Array.IndexOf(SettingsGroups, settingsGroup) ? 10 : -10;
             bool changed = group != settingsGroup;
             settingsGroup = group;
-            int n = 0;
             foreach (UIElement child in E<StackPanel>("SettingsRoot").Children)
             {
                 FrameworkElement fe = child as FrameworkElement;
                 if (fe == null || !(fe.Tag is string)) continue;
                 bool show = (string)fe.Tag == group;
                 fe.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-                if (show && changed) SlideIn(fe, from, 50 * n++);   // разделы вкладки въезжают по очереди
+                if (show && changed) SlideIn(fe, from);
             }
             E<ScrollViewer>("PageSettings").ScrollToTop();
         }
@@ -74,31 +73,27 @@ namespace ZapretLauncher
                 double y = nav.TranslatePoint(new Point(0, 0), E<Grid>("NavGroup")).Y - 3;
                 TranslateTransform pill = E<Border>("NavPill").RenderTransform as TranslateTransform;
                 if (pill == null || pill.IsFrozen) { pill = new TranslateTransform(); E<Border>("NavPill").RenderTransform = pill; }
-                pill.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(y, new Duration(TimeSpan.FromMilliseconds(260))) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut } });
+                if (MotionEnabled)
+                    pill.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(y, TimeSpan.FromMilliseconds(180)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+                else { pill.BeginAnimation(TranslateTransform.YProperty, null); pill.Y = y; }
             }
             string[] pages = { "Home", "Strategies", "Vpn", "Domains", "Settings", "Log" };   // в порядке бокового меню
             int index = Array.IndexOf(pages, name);
             // страница въезжает с той стороны, куда двинулись по меню: ниже — снизу, выше — сверху
-            double from = index >= pageIndex ? 14 : -14;
+            double from = index == pageIndex ? 0 : index > pageIndex ? 10 : -10;
             pageIndex = index;
             foreach (string p in pages)
             {
                 FrameworkElement page = E<FrameworkElement>("Page" + p);
                 page.Visibility = p == name ? Visibility.Visible : Visibility.Collapsed;
-                if (p != name) continue;
-                TranslateTransform tr = new TranslateTransform(0, from);
-                page.RenderTransform = tr;
-                Duration d = new Duration(TimeSpan.FromMilliseconds(260));
-                IEasingFunction ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-                page.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, d) { EasingFunction = ease });
-                tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(from, 0, d) { EasingFunction = ease });
+                if (p == name) SlideIn(page, from, true);
             }
+            RefreshHomeActivity();
             if (name == "Domains") UpdateDomainUi();
             if (name == "Vpn")
             {
                 CheckClipboard();
                 RefreshVpnUi();
-                if (vpnPing.Count == 0 && cfg.VpnServers.Count > 0) { Task t = PingVpnServers(); }   // пинг — один раз при первом открытии
             }
             if (name == "Settings") UpdateFilterUi();
         }

@@ -35,7 +35,7 @@ namespace ZapretLauncher
         string trayState, cardState;
         DateTime historyMinute;
         bool animateCards;                              // следующая сборка карточек сайтов — с появлением по очереди
-        DispatcherTimer statusTimer, updateTimer;
+        DispatcherTimer statusTimer, updateTimer, profileIpTimer;
 
         // состояние
         bool busy, picking, cancelPick, exiting, hintShown, filling, trayActive, siteChecking, netChanged = true;
@@ -79,6 +79,7 @@ namespace ZapretLauncher
             Toasts.Init();
             BuildTray();
             WireEvents();
+            BindHomeVisuals();
             E<ListBox>("LogList").ItemsSource = logView;
             Log.Line += line => window.Dispatcher.BeginInvoke(new Action(() => AddLogLine(line)));
             try { foreach (string line in File.ReadLines(Paths.Log).Reverse().Take(600).Reverse()) AddLogLine(line); } catch { }
@@ -162,6 +163,8 @@ namespace ZapretLauncher
                 else Exit(false);
                 return;
             }
+            if (!RecoverPendingPreset()) { Exit(false); return; }
+            PruneServerHistory();
             try { ApplyVpnFirewall(cfg.VpnOn && cfg.VpnKillSwitch, true); }
             catch (Exception e)
             {
@@ -228,14 +231,16 @@ namespace ZapretLauncher
             }
             RefreshVpnUi();
 
+            healthDue = DateTime.Now.Add(HealthInterval());
+            statusTimer = Timer(TimeSpan.FromSeconds(1), async delegate { await OnTick(); });
+            profileIpTimer = Timer(TimeSpan.FromMinutes(1), delegate { StartProfileIpCheck(); });
             updateTimer = Timer(TimeSpan.FromHours(6), async delegate
             {
                 bool ok = await BackgroundUpdate();
                 updateTimer.Interval = ok ? TimeSpan.FromHours(6) : TimeSpan.FromMinutes(5);
             });
             if (!installedNow && !await BackgroundUpdate()) updateTimer.Interval = TimeSpan.FromMinutes(5);
-            healthDue = DateTime.Now.Add(HealthInterval());
-            statusTimer = Timer(TimeSpan.FromSeconds(1), async delegate { await OnTick(); });
+            if (quitting || exiting) return;
             // после самообновления старый exe ещё может быть занят завершающимся процессом — пробуем удалить ещё несколько раз
             for (int i = 0; i < 10 && File.Exists(Paths.Exe + ".old"); i++) { await Task.Delay(1000); SelfUpdate.CleanupOld(); }
             UpdateTitle();
@@ -287,7 +292,7 @@ namespace ZapretLauncher
                 if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) throw new Exception(dir + " — ссылка на другую папку");
                 // 4.0.6 клал команды в профиль пользователя — убираем пустую папку оттуда
                 try { Directory.Delete(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZapretLauncher")); } catch { }
-                commandWatcher = new FileSystemWatcher(dir, "command.txt");
+                commandWatcher = new FileSystemWatcher(dir, "command*.txt");
                 FileSystemEventHandler h = (s, e) => window.Dispatcher.BeginInvoke(new Action(async () => await RunCommandFile()));
                 commandWatcher.Created += h;
                 commandWatcher.Changed += h;
@@ -295,21 +300,52 @@ namespace ZapretLauncher
                 commandWatcher.EnableRaisingEvents = true;
             }
             catch (Exception e) { Log.Write("Команды из панели задач недоступны: " + e.Message); return; }
-            if (File.Exists(TaskbarMenu.CommandFile)) window.Dispatcher.BeginInvoke(new Action(async () => await RunCommandFile()));   // лаунчер запустили ради команды
+            window.Dispatcher.BeginInvoke(new Action(async () => await RunCommandFile()));
+        }
+
+        bool drainingCommands, commandsPending;
+
+        internal static IEnumerable<string> PendingCommands(string dir)
+        {
+            return Directory.GetFiles(dir, "command*.txt")
+                .Where(path => System.IO.Path.GetFileName(path) == "command.txt" ||
+                    System.Text.RegularExpressions.Regex.IsMatch(System.IO.Path.GetFileName(path), @"^command-[0-9]{19}-[a-f0-9]{32}\.txt$"))
+                .OrderBy(path => System.IO.Path.GetFileName(path) == "command.txt" ? "" : path, StringComparer.Ordinal);
         }
 
         async Task RunCommandFile()
         {
-            string command = null;
-            for (int i = 0; i < 5 && command == null; i++)
+            if (drainingCommands) { commandsPending = true; return; }
+            if (exiting) return;
+            drainingCommands = true;
+            try
             {
-                bool busyFile = false;
-                try { command = File.ReadAllText(TaskbarMenu.CommandFile).Trim(); File.Delete(TaskbarMenu.CommandFile); }
-                catch (FileNotFoundException) { return; }
-                catch { busyFile = true; }
-                if (busyFile) await Task.Delay(100);   // помощник ещё пишет файл
+                string dir = System.IO.Path.GetDirectoryName(TaskbarMenu.CommandFile);
+                do
+                {
+                    commandsPending = false;
+                    foreach (string file in PendingCommands(dir))
+                    {
+                        if (exiting || quitting) return;
+                        try
+                        {
+                            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 || new FileInfo(file).Length > 4096) continue;
+                            string command = File.ReadAllText(file).Trim();
+                            File.Delete(file);
+                            while (busy && !exiting && !quitting) await Task.Delay(100);
+                            if (!exiting && !quitting) await ExecuteMenuCommand(command);
+                        }
+                        catch (FileNotFoundException) { }
+                        catch (Exception e) { Log.Write("Меню: " + e.Message); }
+                    }
+                } while (commandsPending && !quitting && !exiting);
             }
-            if (string.IsNullOrEmpty(command) || exiting) return;
+            catch (Exception e) { Log.Write("Меню: " + e.Message); }
+            finally { drainingCommands = false; }
+        }
+
+        async Task ExecuteMenuCommand(string command)
+        {
             if (command == "start") { if (!Zapret.Running) await StartBypassUi(); }
             else if (command == "stop") { if (Zapret.Running || pausedByVpn) await StopBypassUi(); }
             else if (command == "pick") { ShowWindow(); await StartAutoPickUi(false); }
@@ -348,7 +384,14 @@ namespace ZapretLauncher
 
         async Task OnTick()
         {
-            if (busy || exiting) return;
+            if (exiting || quitting) return;
+            UpdateHomeTraffic();
+            if (busy)
+            {
+                if (HomeVisible) UpdateGreeting();
+                return;
+            }
+            if (!Idle) RefreshPresetTitle();
             if (Idle) UpdateTray(); else UpdateUi();
             if (ticking) return;
             ticking = true;
@@ -384,7 +427,6 @@ namespace ZapretLauncher
                 if (was != vpnRunning) RefreshVpnUi();
                 await VpnHealth();
             }
-            if (vpnRunning && tick % 60 == 7) StartProfileIpCheck();
             if (vpnRunning && !idle && tick % 2 == 0) await UpdateVpnTraffic();
             if (vpnConnShown && !idle && tick % 2 == 1 && E<FrameworkElement>("PageVpn").Visibility == Visibility.Visible) await RefreshConnections();
             // подписка обновляется сама раз в сутки — новые серверы, остаток трафика и срок
@@ -453,14 +495,33 @@ namespace ZapretLauncher
             }
         }
 
+        bool homeBusyShown;
         void BusyRing(bool on)
         {
+            homeBusyShown = on;
             // штрих бежит по контуру: смещение на длину штриха и пробела (120) — ровно один оборот
             Shape ring = E<Shape>("BusyRing");
+            if (!HomeMotionActive)
+            {
+                ring.BeginAnimation(Shape.StrokeDashOffsetProperty, null);
+                ring.BeginAnimation(UIElement.OpacityProperty, null);
+                ring.Opacity = 0;
+                return;
+            }
             if (on) ring.BeginAnimation(Shape.StrokeDashOffsetProperty, new DoubleAnimation(0, -120, new Duration(TimeSpan.FromSeconds(1.1))) { RepeatBehavior = RepeatBehavior.Forever });
             DoubleAnimation fade = new DoubleAnimation(on ? 1 : 0, new Duration(TimeSpan.FromMilliseconds(200)));
             if (!on) fade.Completed += delegate { if (!busy) ring.BeginAnimation(Shape.StrokeDashOffsetProperty, null); };
             ring.BeginAnimation(UIElement.OpacityProperty, fade);
+        }
+
+        async Task<bool> StopComponent(string name, Func<Task> stop)
+        {
+            try { await stop(); return true; }
+            catch (Exception e)
+            {
+                Log.Write("Ошибка при выходе · " + name + " · " + Report.SanitizeVpn(e.Message, cfg));
+                return false;
+            }
         }
 
         // «Выход» из меню трея: обход и Telegram-прокси выключаются вместе с лаунчером.
@@ -469,6 +530,7 @@ namespace ZapretLauncher
         {
             if (exiting || quitting) return;
             quitting = true;
+            RefreshHomeActivity();
             if (picking) cancelPick = true;
             if (connectionCancellation != null) connectionCancellation.Cancel();
             while (busy) await Task.Delay(100);
@@ -476,18 +538,17 @@ namespace ZapretLauncher
             wantRunning = false;   // чтобы сторож не перезапустил winws, пока лаунчер закрывается
             pausedByVpn = false;
             if (statusTimer != null) statusTimer.Stop();
+            if (profileIpTimer != null) profileIpTimer.Stop();
             HideFlyout();
             tray.Text = "Zapret: " + T("выключаю обход…");
-            try
-            {
-                await Zapret.Stop(false);
-                await Telegram.StopProxy();
-                await Task.Run(() => VpnFirewall.Clear());
-                Vpn.StopTestCores();
-                await Vpn.Stop();   // VPN тоже выключается вместе с лаунчером; при следующем запуске включится снова, если был включён
-            }
-            catch (Exception e) { Log.Write("Не удалось остановить обход при выходе: " + e.Message); }
-            Log.Write("Лаунчер закрыт, обход выключен");
+            // Каждому компоненту даём завершиться даже при ошибке предыдущего.
+            bool ok = await StopComponent("zapret", () => Zapret.Stop(false));
+            ok &= await StopComponent("Telegram", Telegram.StopProxy);
+            ok &= await StopComponent("Проверка серверов", () => { Vpn.StopTestCores(); return Task.CompletedTask; });
+            bool stopped = await StopComponent("VPN", Vpn.Stop);
+            if (stopped) ok &= await StopComponent("Защита VPN", () => Task.Run(() => VpnFirewall.Clear()));
+            else ok = false;
+            Log.Write(ok ? "Лаунчер закрыт, обход выключен" : "Лаунчер закрыт с ошибками остановки");
             Exit();
         }
 
@@ -499,9 +560,11 @@ namespace ZapretLauncher
             {
                 if (saveSettings) { SaveWindowSize(); AutoBackup(); }
                 StateHistory.Save();
+                historyWork.GetAwaiter().GetResult();
             }
             exiting = true;
-            foreach (DispatcherTimer t in new[] { statusTimer, updateTimer }) if (t != null) t.Stop();
+            RefreshHomeActivity();
+            foreach (DispatcherTimer t in new[] { statusTimer, updateTimer, profileIpTimer }) if (t != null) t.Stop();
             tray.Visible = false;
             tray.Dispose();
             if (flyout != null) flyout.Close();

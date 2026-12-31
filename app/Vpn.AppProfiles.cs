@@ -15,6 +15,7 @@ namespace ZapretLauncher
     {
         public string App { get; set; }
         public string Server { get; set; }
+        public bool RequireExpectedIp { get; set; }
         public string ExpectedIp { get; set; }
         public string Network { get; set; }
 
@@ -35,6 +36,11 @@ namespace ZapretLauncher
                 .OrderByDescending(profile => !string.IsNullOrEmpty(profile.Network))
                 .GroupBy(profile => profile.App, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First()).ToArray();
+        }
+
+        internal bool MustBlock(string observed)
+        {
+            return RequireExpectedIp && Server != Direct && (observed == null || NormalizeIp(ExpectedIp ?? "") != observed);
         }
 
         internal static string NormalizeIp(string text)

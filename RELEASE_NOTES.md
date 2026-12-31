@@ -3,6 +3,31 @@
 
 ![Zapret Launcher](https://raw.githubusercontent.com/Pont1fe/zapret-launcher/main/docs/screenshots/demo-en.gif)
 
+### 4.4.0 — Home and network activity / Главная и сетевая активность
+
+- The robot reflects connection checks, IP confirmation and traffic holds. Click it for the suggested action. / Робот реагирует на проверку связи, ожидание IP и паузу трафика. Нажмите на него, чтобы выполнить предложенное действие.
+- Home shows total network activity and VPN throughput. The network total includes VPN traffic. / На главной появились графики «Сеть» и «VPN». Общий показатель уже включает VPN.
+- App routes show configured rules and explain holds. Click an app to open diagnostics. / У программ видны правила и причины паузы. По нажатию открывается диагностика.
+- Pick a color or pause motion beside the robot. Home effects stop while hidden and respect Windows animation settings. / Справа от робота можно выбрать акцент или остановить движение. Эффекты на главной учитывают настройки Windows и останавливаются при сворачивании окна.
+
+### 4.3.0 — VPN status and app routes / Состояние VPN и маршруты приложений
+
+- Home, VPN and the tray use the same connection status. Disconnecting with active app protection asks for confirmation / Главная, раздел VPN и трей показывают единый статус. При отключении VPN с активной защитой приложений появится предупреждение.
+- Expand app routes on Home to see which apps are paused and open diagnostics / Раскройте «Маршруты приложений» на главной, чтобы узнать причину паузы и открыть диагностику программы.
+- Choose by latency or local download speed within the filtered server list / В отфильтрованном списке можно выбрать сервер по отклику или измеренной скорости загрузки.
+- Preview a domain with the saved and pending rules offline / Введите адрес в предпросмотре маршрутов и сравните сохранённые правила с черновиком без запроса к сайту.
+- Background version checks keep the controls available. Shutdown logs errors for each component / Пока лаунчер получает сведения о версиях в фоне, управление остаётся доступным. При выходе ошибки остановки каждого компонента попадают в журнал.
+
+### 4.2.0 — Connection profiles and server history / Профили подключения и история серверов
+
+- Save connection profiles, customize Home and try route changes for two minutes with automatic rollback / Сохраняйте профили подключения, настраивайте главную и пробуйте новые маршруты в течение двух минут с автоматическим возвратом настроек.
+- Give servers custom names, search by either name and review latency, speed and response history over 7 and 30 days / Давайте серверам свои имена, ищите по обеим подписям и сравнивайте отклик, скорость и долю ответов за 7 и 30 дней.
+- Limit automatic server selection by country or subscription and review bulk removals before applying them / Ограничивайте автовыбор страной или подпиской и проверяйте массовое удаление серверов перед обновлением списка.
+- Selected apps can wait for the expected public IP. A new VPN session starts its own check even if the previous request is still pending / Для выбранных приложений можно дождаться подтверждения внешнего IP. При переподключении новая проверка начинается сразу, даже если предыдущая ещё идёт.
+- Website cards show HTTP errors. Discord diagnostics show UDP routes when the VPN log has matching connections / На карточках сайтов видны ошибки HTTP. В диагностике Discord можно посмотреть маршрут UDP, если в журнале VPN есть соответствующие соединения.
+
+The standard installer updates the main installation and leaves the Test folder separate / Обычный установщик обновляет основную версию. У тестовой версии остаётся отдельная папка с её настройками.
+
 ### 4.1.4 — Hidden console fix / Запуск без окна консоли
 
 This release carries the same console fix as 4.1.3.1 / В этом релизе то же исправление консоли, что и в 4.1.3.1.

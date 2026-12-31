@@ -112,6 +112,12 @@ namespace ZapretLauncher
         public string VpnSubscription { get; set; }      // адрес подписки, если серверы добавлены из неё
         public string VpnMode { get; set; }              // split — только выбранное, all — весь трафик
         public List<string> VpnDomains { get; set; }     // сайты через VPN (режим split)
+        public List<ConnectionPreset> ConnectionPresets { get; set; }
+        public string SelectedPreset { get; set; }
+        public ConnectionPreset TrialBackup { get; set; }
+        public int HiddenHomeSections { get; set; }
+        public bool ReduceMotion { get; set; }
+        public bool HomeRoutesCollapsed { get; set; }
         public List<VpnAppProfile> VpnAppProfiles { get; set; }
         public List<string> VpnApps { get; set; }        // программы через VPN (режим split), например Spotify.exe
         public string VpnSubInfo { get; set; }          // заголовок subscription-userinfo: трафик и срок подписки
@@ -119,6 +125,10 @@ namespace ZapretLauncher
         public string VpnSubWarned { get; set; }        // о каких этапах подписки уже напомнили (ключи через |, см. Launcher.SubscriptionWarnings)
         public bool VpnHelpDone { get; set; }           // подсказку «Как начать» на странице VPN закрыли
         public bool VpnAutoBest { get; set; }            // при подключении выбирать самый быстрый сервер и уходить с упавшего
+        public string VpnAutoSource { get; set; }
+        public List<string> VpnAutoCountries { get; set; }
+        public bool VpnAutoFallback { get; set; }
+        public VpnRouteDraft PendingVpnRoutes { get; set; }
         public bool VpnKillSwitch { get; set; }
         public List<string> VpnProtectedApps { get; set; }
         public bool VpnHideDead { get; set; }            // в списке серверов не показывать те, что при проверке не работали
@@ -154,6 +164,7 @@ namespace ZapretLauncher
             VpnServers = new List<VpnServer>(); VpnDomains = new List<string>(); VpnApps = new List<string>(); VpnMode = "split"; VpnSubscription = "";
             VpnSubscriptions = new List<VpnSubscription>();
             VpnProtectedApps = new List<string>();
+            ConnectionPresets = new List<ConnectionPreset>();
             VpnAppProfiles = new List<VpnAppProfile>();
         }
 
@@ -199,6 +210,7 @@ namespace ZapretLauncher
             if (c.VpnProtectedApps == null || (raw != null && !raw.Contains("\"VpnProtectedApps\"")))
                 c.VpnProtectedApps = c.VpnKillSwitch ? VpnFirewall.AppScope(c.VpnApps).Take(VpnFirewall.MaxApps).ToList() : new List<string>();
             if (c.VpnMode != "all" && c.VpnMode != "ru") c.VpnMode = "split";
+            if (c.PendingVpnRoutes != null && !c.PendingVpnRoutes.Valid()) c.PendingVpnRoutes = null;
             if (c.VpnSubscriptions == null) c.VpnSubscriptions = new List<VpnSubscription>();
             if (!string.IsNullOrEmpty(c.VpnSubscription) && !c.VpnSubscriptions.Any(s => s.Url == c.VpnSubscription))
                 c.VpnSubscriptions.Add(new VpnSubscription { Id = Guid.NewGuid().ToString("N"), Url = c.VpnSubscription,
@@ -217,7 +229,24 @@ namespace ZapretLauncher
             if (c.SkipVersion == null) c.SkipVersion = "";
             if (string.IsNullOrEmpty(c.Strategy)) c.Strategy = "general.bat";
             if (string.IsNullOrEmpty(c.Language)) c.Language = "auto";
+            if (c.ConnectionPresets == null) c.ConnectionPresets = new List<ConnectionPreset>();
+            c.ConnectionPresets.RemoveAll(p => p == null || !p.Valid());
             return c;
+        }
+
+        // Чтение конфигурации доступно второму экземпляру. Восстанавливает пробу только владелец мьютекса.
+        internal bool RecoverTrial()
+        {
+            var point = TrialBackup;
+            if (point == null) return true;
+            if (!point.Valid()) return false;
+            var server = point.Resolve(this);
+            if ((point.Server != null && server == null) || !point.PermitsServer(this, server)) return false;
+            point.Apply(this);
+            TrialBackup = null;
+            try { Save(); }
+            catch { TrialBackup = point; throw; }
+            return true;
         }
 
         public void Save()

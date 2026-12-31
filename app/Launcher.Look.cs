@@ -29,12 +29,14 @@ namespace ZapretLauncher
         // Мышь вне окна (сменили с клавиатуры или сама система) — круг из центра; анимация в Windows выключена — сразу
         void ApplyTheme()
         {
-            Image snapshot = window.IsVisible ? Snapshot() : null;
+            Image snapshot = window.IsVisible && MotionEnabled ? Snapshot() : null;
             Grid root = E<Grid>("Root");
             if (snapshot != null) root.Children.Add(snapshot);
             Theme.Apply(cfg.Theme, cfg.Transparent, cfg.Accent, File.Exists(Paths.Wallpaper));
             Theme.ApplyWindow(window, TopBarHeight * cfg.Scale / 100.0);
             ShowWallpaper();
+            homeRoutesKey = null;
+            RefreshMotionControls();
             visualActive = null;
             cardState = null;
             UpdateStrategyList();
@@ -239,7 +241,7 @@ namespace ZapretLauncher
         {
             DispatcherTimer old;
             if (tweens.TryGetValue(key, out old)) { old.Stop(); tweens.Remove(key); }
-            if (from == to || !SystemParameters.ClientAreaAnimation) { apply(to); return; }
+            if (from == to || !MotionEnabled) { apply(to); return; }
             DateTime start = DateTime.Now;
             DispatcherTimer t = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
             t.Tick += delegate
@@ -345,23 +347,26 @@ namespace ZapretLauncher
             E<Ellipse>("PowerDot").SetResourceReference(Shape.FillProperty,
                 state == "on" ? "Ok" : state == "pause" ? "Wait" : state == "error" ? "Fail" : "Idle");
         }
-        static void Fade(UIElement e, double to, TimeSpan d)
+        void Fade(UIElement e, double to, TimeSpan d)
         {
             if (e == null) return;
+            if (!MotionEnabled) { e.BeginAnimation(UIElement.OpacityProperty, null); e.Opacity = to; return; }
             e.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(to, new Duration(d)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
-        // Смена вкладки: содержимое въезжает сбоку (справа — если вкладка правее прежней) и проявляется; delay — для появления по очереди
-        static void SlideIn(FrameworkElement e, double fromX, int delayMs = 0)
+        // Смена страницы и вкладки прерывает предыдущий переход без отложенных анимаций.
+        void SlideIn(FrameworkElement e, double offset, bool vertical = false)
         {
-            Duration d = new Duration(TimeSpan.FromMilliseconds(240));
-            IEasingFunction ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            TimeSpan begin = TimeSpan.FromMilliseconds(delayMs);
-            TranslateTransform tr = new TranslateTransform(fromX, 0);
+            e.BeginAnimation(UIElement.OpacityProperty, null);
+            e.Opacity = 1;
+            if (!MotionEnabled || offset == 0) { e.RenderTransform = Transform.Identity; return; }
+            Duration d = new Duration(TimeSpan.FromMilliseconds(180));
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var tr = new TranslateTransform();
             e.RenderTransform = tr;
-            e.Opacity = 0;
-            e.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, d) { EasingFunction = ease, BeginTime = begin });
-            tr.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(fromX, 0, d) { EasingFunction = ease, BeginTime = begin });
+            e.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(.55, 1, d) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
+            tr.BeginAnimation(vertical ? TranslateTransform.YProperty : TranslateTransform.XProperty,
+                new DoubleAnimation(offset, 0, d) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
         }
 
         static void Slide(FrameworkElement e, double x, TimeSpan d)

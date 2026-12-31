@@ -12,7 +12,11 @@ namespace ZapretLauncher
     {
         static string T(string s) { return I18n.T(s); }
 
-        public static string Mbps(double v) { return (v < 10 ? v.ToString("0.0") : v.ToString("0")) + " " + T("Мбит/с"); }
+        public static string Mbps(double v)
+        {
+            string value = v > 0 && v < 0.005 ? "< " + 0.01.ToString("0.00") : v.ToString(v > 0 && v < 0.1 ? "0.00" : v < 10 ? "0.0" : "0");
+            return value + " " + T("Мбит/с");
+        }
 
         public static string Bytes(long b)
         {

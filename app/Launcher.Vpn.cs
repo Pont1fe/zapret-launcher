@@ -39,41 +39,51 @@ namespace ZapretLauncher
         string vpnActive;
         int vpnRouteRevision;
         int vpnAppliedRevision;
-        string VpnKey() { return CurrentServer == null ? null : CurrentServer.Link + "|" + cfg.VpnMode; }
+        string VpnKey() { return CurrentServer == null ? null : VpnAppProfile.ServerId(CurrentServer.Link) + "|" + cfg.VpnMode; }
         bool VpnSwitching { get { return vpnRunning && (vpnAppliedRevision != vpnRouteRevision || vpnActive != VpnKey()); } }
 
         // ---------- Пинг, автовыбор сервера, трафик ----------
         readonly Dictionary<string, int> vpnPing = new Dictionary<string, int>();   // ссылка → мс (-1 нет ответа, -2 UDP)
+        readonly Dictionary<string, int> vpnRetryLatency = new Dictionary<string, int>();
         readonly Dictionary<string, double> vpnSpeed = new Dictionary<string, double>();   // ссылка → Мбит/с по последнему замеру (-1 не скачалось)
         bool vpnPinging, vpnSpeedTesting;
 
-        // Скорость: выбранный сервер и самые быстрые по проверке (всего до 5), по 5 секунд на каждый. Качаем через тестовое ядро —
+        // Скорость: выбранный сервер и до четырёх других из открытой подписки. Качаем через тестовое ядро —
         // работающий VPN не переподключается. AmneziaWG так не проверить (как и пингом)
         async Task SpeedTestServers()
         {
             if (vpnSpeedTesting || vpnPinging || cfg.VpnServers.Count == 0) return;
-            if (!cfg.VpnServers.Any(s => vpnPing.ContainsKey(s.Link))) await PingVpnServers();
-            List<VpnServer> servers = ServerList.SpeedCandidates(cfg.VpnServers, vpnPing, cfg.VpnSelected, 5).Select(i => cfg.VpnServers[i]).ToList();
-            if (servers.Count == 0) { Text("VpnInfo").Text = T("Скорость проверить не на чем: серверы не отвечают (AmneziaWG так не проверить)"); return; }
+            List<VpnServer> servers = SpeedScope();
+            TextBlock status = Text("VpnCheckStatus");
+            if (servers.Count == 0) { status.Text = T("Скорость проверить не на чем: серверы не отвечают (AmneziaWG так не проверить)"); return; }
+            previewPaused = false;
+            measurementCancel = new System.Threading.CancellationTokenSource();
+            var token = measurementCancel.Token;
             vpnSpeedTesting = true;
             RefreshVpnUi();
             int done = 0;
-            Text("VpnInfo").Text = T("Замеряю скорость") + ": 0 / " + servers.Count + "…";
+            status.Text = T("Замеряю скорость") + ": 0 / " + servers.Count + "…";
             try
             {
-                await Vpn.Speeds(servers, 5, (i, mbps) =>
+                double[] speeds = await Vpn.MeasureSpeed(servers, 5, (i, mbps) =>
                 {
+                    if (token.IsCancellationRequested) return;
                     vpnSpeed[servers[i].Link] = mbps;
-                    Text("VpnInfo").Text = T("Замеряю скорость") + ": " + (++done) + " / " + servers.Count + "…";
-                    RefreshVpnUi();
-                });
+                    speedChecked[servers[i].Link] = DateTime.Now;
+                    status.Text = T("Замеряю скорость") + ": " + (++done) + " / " + servers.Count + "…";
+                    UpdateServerValues();
+                }, 1, token);
+                token.ThrowIfCancellationRequested();
+                for (int i = 0; i < servers.Count; i++) vpnSpeed[servers[i].Link] = speeds[i];
+                SaveMeasurements(null, servers.Select(s => s.Link).Distinct().ToDictionary(link => link, link => vpnSpeed[link]));
                 VpnServer best = servers.Where(s => vpnSpeed.ContainsKey(s.Link) && vpnSpeed[s.Link] > 0).OrderByDescending(s => vpnSpeed[s.Link]).FirstOrDefault();
-                Text("VpnInfo").Text = best == null ? T("Ни через один сервер не скачался тестовый файл")
-                                                    : T("Быстрее всех") + ": " + Vpn.DisplayName(best.Name) + " — " + Formats.Mbps(vpnSpeed[best.Link]);
+                status.Text = best == null ? T("Ни через один сервер не скачался тестовый файл")
+                                                    : T("Быстрее всех") + ": " + ServerTitle(best) + " — " + Formats.Mbps(vpnSpeed[best.Link]);
                 Log.Write("VPN: скорость — " + string.Join(", ", servers.Select(s => Vpn.DisplayName(s.Name) + " " + (vpnSpeed.ContainsKey(s.Link) && vpnSpeed[s.Link] > 0 ? Formats.Mbps(vpnSpeed[s.Link]) : "—"))));
             }
-            catch (Exception e) { Text("VpnInfo").Text = T("Не удалось замерить скорость: ") + T(e.Message); }
-            finally { vpnSpeedTesting = false; RefreshVpnUi(); }
+            catch (OperationCanceledException) { status.Text = T("Проверка остановлена"); }
+            catch (Exception e) { status.Text = T("Не удалось замерить скорость: ") + Report.SanitizeVpn(e.Message, cfg); }
+            finally { measurementCancel.Dispose(); measurementCancel = null; vpnSpeedTesting = false; PruneServerMeasurements(); RefreshVpnUi(); }
         }
         int vpnDeadChecks;
         DateTime vpnHealthDue = DateTime.MinValue;
@@ -81,50 +91,248 @@ namespace ZapretLauncher
         DateTime vpnTrafficAt;
         string vpnSpeedText = "";
 
-        async Task PingVpnServers()
+
+        List<VpnServer> vpnPreviewCandidates;
+        bool vpnPreviewPending;
+
+        void QueueVpnPreview(IEnumerable<VpnServer> shown)
         {
-            if (vpnPinging || cfg.VpnServers.Count == 0) return;
-            vpnPinging = true;
-            Text("VpnInfo").Text = T("Проверяю серверы: открываю сайт через каждый…");
+            if (quitting || exiting || vpnPane != "Servers" ||
+                E<FrameworkElement>("PageVpn").Visibility != Visibility.Visible) return;
+            vpnPreviewCandidates = shown.Where(s => !s.MissingFromSubscription && !vpnPing.ContainsKey(s.Link))
+                .GroupBy(s => s.Link).Select(g => g.First()).Take(40).ToList();
+            if (!previewPaused && !DemoMode && !vpnPreviewPending && !vpnPinging && !vpnSpeedTesting && vpnPreviewCandidates.Count > 0)
+            {
+                Task preview = CheckVpnPreview();
+            }
+        }
+
+        async Task CheckVpnPreview()
+        {
+            vpnPreviewPending = true;
+            bool viewChanged = false;
             try
             {
-                List<VpnServer> list = cfg.VpnServers.ToList();
-                int[] ms = await Vpn.Delays(list);   // настоящий запрос через каждый сервер, а не просто соединение
-                for (int i = 0; i < list.Count; i++) vpnPing[list[i].Link] = ms[i];
-                int ok = ms.Count(m => m >= 0);
-                Text("VpnInfo").Text = T("Работают серверов") + ": " + ok + " " + T("из") + " " + list.Count + ". " + T("Время — сколько открывается сайт через сервер");
+                await Task.Delay(250);
+                if (quitting || exiting || vpnPinging || vpnSpeedTesting || previewPaused || vpnPane != "Servers" ||
+                    E<FrameworkElement>("PageVpn").Visibility != Visibility.Visible) return;
+                var view = VpnPreviewView();
+                var batch = vpnPreviewCandidates;
+                await CheckVpnServers(batch, true);
+                viewChanged = !view.Equals(VpnPreviewView()) || (vpnAnsweredOnly && batch.Any(s => vpnPing.ContainsKey(s.Link)) && vpnPreviewCandidates.Count > 0);
             }
-            finally { vpnPinging = false; }
-            RefreshVpnUi();
+            catch (Exception e) { Text("VpnCheckStatus").Text = Report.SanitizeVpn(e.Message, cfg); }
+            finally { vpnPreviewPending = false; }
+            if (viewChanged) RefreshVpnUi();
+        }
+
+        Tuple<string, string, string, bool> VpnPreviewView()
+        {
+            return Tuple.Create(vpnSource, vpnTab, E<TextBox>("VpnSearch").Text, vpnFavoritesOnly);
+        }
+
+        List<VpnServer> VpnSourceCandidates()
+        {
+            return visibleScope.ToList();
+        }
+
+        async Task PingVpnSource(bool all)
+        {
+            if (vpnPinging || vpnSpeedTesting) return;
+            previewPaused = false;
+            try { await CheckVpnServers(all ? cfg.VpnServers.Where(MatchesVpnSource).Where(s => !s.MissingFromSubscription).ToList() : VpnSourceCandidates(), true); }
+            catch (Exception e) { Text("VpnCheckStatus").Text = Report.SanitizeVpn(e.Message, cfg); }
+        }
+
+        async Task CheckVpnServers(List<VpnServer> list, bool showProgress)
+        {
+            if (vpnPinging || list.Count == 0) return;
+            vpnPinging = true;
+            if (showProgress) measurementCancel = new System.Threading.CancellationTokenSource();
+            var token = showProgress ? measurementCancel.Token : System.Threading.CancellationToken.None;
+            int ok = 0;
+            string checking = T("Проверяю серверы: открываю сайт через каждый…");
+            TextBlock status = Text("VpnCheckStatus");
+            status.Text = showProgress ? checking + " 0 / " + list.Count : checking;
+            try
+            {
+                RefreshVpnUi();
+                int batchSize = showProgress ? 40 : Math.Min(40, list.Count);
+                var measured = new Dictionary<string, int>();
+                for (int start = 0; start < list.Count; start += batchSize)
+                {
+                    if (showProgress && (quitting || exiting)) return;
+                    var batch = list.GetRange(start, Math.Min(batchSize, list.Count - start));
+                    token.ThrowIfCancellationRequested();
+                    int[] ms = await Vpn.ProbeDelays(batch, false, token);
+                    token.ThrowIfCancellationRequested();
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        string link = batch[i].Link;
+                        measured[link] = ms[i];
+                        importedVpnDelays.Remove(link);
+                        vpnRetryLatency.Remove(link);
+                        vpnPing[link] = ms[i] == -1 ? ServerList.Unconfirmed : ms[i];
+                    }
+                    ok += ms.Count(m => m >= 0);
+                    if (showProgress && start + batch.Count < list.Count)
+                    {
+                        status.Text = checking + " " + (start + batch.Count) + " / " + list.Count;
+                        UpdateServerValues();
+                    }
+                }
+                var failed = ServerList.FailedCountries(cfg.VpnServers, measured).ToList();
+                foreach (var group in failed)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (quitting || exiting) return;
+                    string country = Vpn.CountryCode(group[0].Name);
+                    status.Text = T("Перепроверяю страну") + " · " + T(Vpn.CountryName(country) ?? country);
+                    UpdateServerValues();
+                    var samples = group.GroupBy(s => VpnAppProfile.ServerId(s.Link)).Select(g => g.First())
+                        .OrderByDescending(s => Vpn.AlternateXray(s.Link)).Take(3).ToList();
+                    try
+                    {
+                        int[] retry = await Vpn.ProbeDelays(samples, true, token);
+                        token.ThrowIfCancellationRequested();
+                        for (int j = 0; j < samples.Count; j++)
+                        {
+                            if (retry[j] < 0) continue;
+                            if (Vpn.AlternateXray(samples[j].Link)) vpnRetryLatency[samples[j].Link] = retry[j];
+                            else
+                            {
+                                measured[samples[j].Link] = retry[j];
+                            }
+                        }
+                        if (retry.All(ms => ms == -1))
+                        {
+                            foreach (var untested in group.Except(samples)) measured[untested.Link] = ServerList.Unconfirmed;
+                            continue;
+                        }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception e)
+                    {
+                        Log.Write("VPN: повторная проверка — " + Report.SanitizeVpn(e.Message, cfg));
+                    }
+                    foreach (var item in group) if (measured[item.Link] == -1) measured[item.Link] = ServerList.Unconfirmed;
+                }
+                foreach (var result in measured)
+                {
+                    vpnPing[result.Key] = result.Value;
+                    UpdateHistory(result.Key, result.Value);
+                }
+                SaveMeasurements(measured, null);
+
+                int uncertain = list.Count(s => PingOf(s) == ServerList.Unconfirmed);
+                ok = list.Count(s => PingOf(s) >= 0);
+                status.Text = T("Работают серверов") + ": " + ok + " " + T("из") + " " + list.Count + ". " +
+                    (uncertain > 0 ? T("Нужна проверка") + ": " + uncertain + ". " : "") + T("Время — сколько открывается сайт через сервер");
+            }
+            catch (OperationCanceledException) { status.Text = T("Проверка остановлена"); }
+            finally
+            {
+                if (showProgress) { measurementCancel.Dispose(); measurementCancel = null; }
+                vpnPinging = false;
+                PruneServerMeasurements();
+                RefreshVpnUi();
+            }
+        }
+
+        void UpdateHistory(string link, int ms)
+        {
+            if (ms < -1) return;
+            ServerHistory history;
+            if (!vpnHistory.TryGetValue(link, out history)) vpnHistory[link] = history = new ServerHistory();
+            history.Record(ms);
         }
 
         int BestServer(int exclude = -1) { return ServerList.Best(cfg.VpnServers, vpnPing, exclude); }
 
-        async Task SelectBestServer()
+        // Только замеры загрузки на этом ПК. Скорость из имени или импортированного отчёта не участвует.
+        bool HasLocalSpeed(VpnServer server)
         {
-            await PingVpnServers();
-            int best = BestServer();
-            if (best < 0) { Text("VpnInfo").Text = T("Ни один сервер не ответил — проверьте интернет или подписку"); return; }
-            if (best == cfg.VpnSelected) return;
-            cfg.VpnSelected = best;
-            Log.Write("VPN: выбран самый быстрый сервер — " + CurrentServer.Name);
-            await ApplyVpnChanges();
+            double speed = SpeedOf(server);
+            int? ping = PingOf(server);
+            return !server.MissingFromSubscription && speedChecked.ContainsKey(server.Link) &&
+                speed > 0 && !double.IsInfinity(speed) && ping >= 0;
+        }
+
+        VpnServer lastPicked;
+        string pickMessage;
+
+        async Task SelectBestServer(bool selectedSource = false, bool bySpeed = false)
+        {
+            if (vpnPinging || vpnSpeedTesting || busy) return;
+            TextBlock status = Text("VpnCheckStatus");
+            try
+            {
+                var candidates = selectedSource ? VpnSourceCandidates() : cfg.VpnServers.ToList();
+                int best;
+                if (bySpeed)
+                {
+                    var winner = candidates.Where(HasLocalSpeed).OrderByDescending(SpeedOf)
+                        .ThenBy(s => ServerList.Rank(PingOf(s))).FirstOrDefault();
+                    if (winner == null) { status.Text = T("Сначала измерьте скорость в этом списке."); return; }
+                    best = candidates.IndexOf(winner);
+                }
+                else
+                {
+                    best = ServerList.Best(candidates, vpnPing);
+                    if (!selectedSource || best < 0 || importedVpnDelays.ContainsKey(candidates[best].Link))
+                    {
+                        var view = VpnPreviewView();
+                        previewPaused = false;
+                        await CheckVpnServers(candidates, selectedSource);
+                        if (previewPaused || busy || (selectedSource && !view.Equals(VpnPreviewView()))) return;
+                        if (selectedSource) candidates = VpnSourceCandidates();
+                        best = ServerList.Best(candidates, vpnPing);
+                    }
+                }
+                if (quitting || exiting) return;
+                int index = best < 0 ? -1 : cfg.VpnServers.IndexOf(candidates[best]);
+                if (index < 0) { status.Text = T("Ни один сервер не ответил — проверьте интернет или подписку"); return; }
+
+                VpnServer server = cfg.VpnServers[index];
+                int? latency = PingOf(server);
+                string metric = (bySpeed ? " · " + Formats.Mbps(SpeedOf(server)) : "") +
+                    (latency >= 0 ? " · " + latency + " " + T("мс") : "");
+                string reason = T(bySpeed ? "Выбор по скорости" : "Выбор по отклику");
+                lastPicked = server;
+                status.Text = pickMessage = reason + " · " + ServerTitle(server) + metric;
+                if (selectedSource && E<TextBox>("VpnSearch").Text.Trim().Length == 0) vpnTab = Vpn.CountryCode(server.Name) ?? "";
+                if (index != cfg.VpnSelected)
+                {
+                    cfg.VpnSelected = index;
+                    Log.Write(reason + " · " + Vpn.DisplayName(server.Name) + metric);
+                    await ApplyVpnChanges();
+                }
+                else RefreshVpnUi();
+            }
+            catch (Exception e) { status.Text = Report.SanitizeVpn(e.Message, cfg); }
         }
 
         // Автовыбор: текущий сервер дважды подряд не ответил — переходим на самый быстрый из отвечающих
         async Task VpnHealth()
         {
-            if (!cfg.VpnAutoBest || !vpnRunning || busy || vpnHealthChecking || CurrentServer == null || DateTime.Now < vpnHealthDue) return;
+            if (!cfg.VpnAutoBest || !vpnRunning || busy || vpnPinging || vpnSpeedTesting || vpnHealthChecking || CurrentServer == null || DateTime.Now < vpnHealthDue) return;
             vpnHealthDue = DateTime.Now.AddMinutes(1);
             int generation = vpnHealthGeneration;
             int ms = await Vpn.VerifyTraffic();   // проверочный запрос идёт через VPN
-            if (generation != vpnHealthGeneration || VpnSwitching || quitting) return;
-            if (ms != -1) { vpnDeadChecks = 0; return; }
+            if (generation != vpnHealthGeneration || !vpnRunning || VpnSwitching || quitting || exiting || busy || !cfg.VpnAutoBest) return;
+            if (CurrentServer != null && ms >= -1)
+            {
+                RecordVpnProbe(ms);
+                UpdateHistory(CurrentServer.Link, ms);
+                SaveMeasurements(new Dictionary<string, int> { { CurrentServer.Link, ms } }, null);
+            }
+            if (ms != -1) { vpnDeadChecks = 0; vpnAutoWaiting = false; return; }
             if (++vpnDeadChecks < 2 || cfg.VpnServers.Count < 2) return;
             vpnDeadChecks = 0;
-            await PingVpnServers();
-            int best = BestServer(cfg.VpnSelected);
-            if (best < 0) return;
+            var previous = CurrentServer;
+            int best = await PickAutoServer(cfg.VpnSelected);
+            if (best < 0 || generation != vpnHealthGeneration || !cfg.VpnOn || !vpnRunning || busy ||
+                quitting || exiting || previous != CurrentServer || VpnSwitching || !cfg.VpnAutoBest) return;
             string from = CurrentServer.Name;
             cfg.VpnSelected = best;
             Notify("VPN: сервер «" + from + "» не отвечает — переключаюсь на «" + CurrentServer.Name + "»");
@@ -134,15 +342,21 @@ namespace ZapretLauncher
         // Скорость и объём трафика через VPN — раз в пару секунд, пока это видно
         async Task UpdateVpnTraffic()
         {
+            if (DemoMode) return;
+            DateTime? session = vpnConnectedAt;
             long[] t = vpnRunning ? await Vpn.Traffic() : null;
+            if (session != vpnConnectedAt || exiting || quitting) return;
+            double? homeRate = null;
             if (t == null) { vpnTrafficLast = null; vpnSpeedText = ""; }
             else
             {
-                DateTime now = DateTime.Now;
+                DateTime now = DateTime.UtcNow;
                 if (vpnTrafficLast != null)
                 {
                     double sec = Math.Max(0.5, (now - vpnTrafficAt).TotalSeconds);
                     double down = Math.Max(0, t[0] - vpnTrafficLast[0]) * 8 / sec / 1e6, up = Math.Max(0, t[1] - vpnTrafficLast[1]) * 8 / sec / 1e6;
+                    if (sec <= HomeTrafficMaxGap && now > vpnTrafficAt && t[0] >= vpnTrafficLast[0] && t[1] >= vpnTrafficLast[1])
+                        homeRate = down + up;
                     vpnSpeedText = "↓ " + Formats.Mbps(down) + "  ↑ " + Formats.Mbps(up) + "  ·  " + T("за сессию") + " " + Formats.Bytes(t[0] + t[1]);
                     vpnSpeeds.Add(down);
                     if (vpnSpeeds.Count > 60) vpnSpeeds.RemoveAt(0);
@@ -150,6 +364,7 @@ namespace ZapretLauncher
                 vpnTrafficLast = t;
                 vpnTrafficAt = now;
             }
+            if (HomeVisible) RecordHomeRate("HomeVpn", homeVpnRates, vpnRunning ? homeRate : null);
             TextBlock traffic = Text("VpnTraffic");
             traffic.Text = vpnSpeedText;
             traffic.Visibility = vpnSpeedText.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -305,7 +520,18 @@ namespace ZapretLauncher
             // тот же файл скачали заново (старый Amnezia отключает) — заменяем, а не добавляем второй
             int same = cfg.VpnServers.FindIndex(s => string.IsNullOrEmpty(s.SubscriptionId)
                 && (Awg.IsAwg(s.Link) || WireGuard.IsLink(s.Link)) && s.Name == server.Name);
-            if (same >= 0) cfg.VpnServers[same] = server;
+            if (same >= 0)
+            {
+                var previous = cfg.VpnServers[same];
+                if (VpnAppProfile.ServerId(previous.Link) == VpnAppProfile.ServerId(server.Link))
+                {
+                    server.Alias = previous.Alias;
+                    server.Favorite = previous.Favorite;
+                }
+                cfg.VpnServers[same] = server;
+                PruneServerMeasurements();
+                PruneServerHistory();
+            }
             else if (!cfg.VpnServers.Any(s => s.Link == server.Link)) cfg.VpnServers.Add(server);
             info.Text = T(same >= 0 ? "Сервер обновлён" : "Сервер добавлен") + ": " + Vpn.DisplayName(server.Name) + ". " +
                         T("Ключи хранятся только на этом компьютере, в настройках лаунчера");
@@ -315,10 +541,14 @@ namespace ZapretLauncher
 
         async Task StartVpn(bool quiet)
         {
+            profileIpChecks = new ProfileIpChecks();
             ResetVpnHealth();
+            int attempt = autoPolicyRevision;
             try { await StartVpnCore(quiet); }
             catch (Exception e)
             {
+                if (attempt == autoPolicyRevision && cfg.VpnAutoBest && vpnAutoRetryAt.HasValue && !quitting && !exiting)
+                    RetryAutoSelection(false);
                 vpnRunning = Vpn.Running;
                 vpnHealthIssue = ZapretLauncher.VpnHealth.Advice(e.ToString(), true);
                 Log.Write("VPN: " + Report.SanitizeVpn(e.Message, cfg));
@@ -331,11 +561,23 @@ namespace ZapretLauncher
         {
             bool reconnecting = cfg.VpnOn && vpnConnectedAt.HasValue;
             // автовыбор: перед подключением — самый быстрый сервер
-            if (cfg.VpnAutoBest && cfg.VpnServers.Count > 1 && !quiet)
+            if (applyingPreset && CurrentServer != null && (CurrentServer.MissingFromSubscription ||
+                (cfg.VpnAutoBest && !cfg.VpnAutoFallback && !ServerList.Allowed(cfg, CurrentServer))))
+                throw new InvalidOperationException(T("Проверьте сервер и настройки профиля."));
+            if (ServerList.RequiresSelection(cfg, CurrentServer, !quiet || (cfg.VpnOn && !vpnConnectedAt.HasValue) || vpnAutoRetryAt.HasValue) && !applyingPreset)
             {
-                await PingVpnServers();
-                int best = BestServer();
-                if (best >= 0) cfg.VpnSelected = best;
+                int policy = autoPolicyRevision;
+                if (vpnPinging || vpnSpeedTesting) { RetryAutoSelection(true); return; }
+                vpnAutoRetryAt = DateTime.UtcNow;
+                int best = await PickAutoServer();
+                if (quitting || exiting || !cfg.VpnAutoBest || policy != autoPolicyRevision) return;
+                if (best < 0)
+                {
+                    RetryAutoSelection(false);
+                    if (cfg.VpnOn) throw new InvalidOperationException(T("Нет доступных серверов для автовыбора. Проверьте подписку и страны."));
+                    return;
+                }
+                cfg.VpnSelected = best;
             }
             VpnServer server = CurrentServer;
             if (server == null) throw new Exception("Сначала добавьте сервер: вставьте ключ или адрес подписки на странице VPN");
@@ -374,6 +616,9 @@ namespace ZapretLauncher
                 await Vpn.Stop();
                 return;
             }
+            // Сведения о выходе относятся к запущенному туннелю, в том числе для профилей без блокировки.
+            profileIpChecks = new ProfileIpChecks();
+            observedProfileIps.Clear();
             if (protect)
             {
                 Exception failure = null;
@@ -381,7 +626,7 @@ namespace ZapretLauncher
                 {
                     ulong tunnel = VpnFirewall.TunnelLuid();
                     if (tunnel == 0) throw new InvalidOperationException("Адаптер VPN не появился — подключение отменено");
-                    VpnFirewall.ApplyScoped(true, tunnel, scope);
+                    VpnFirewall.ApplyWithHolds(true, tunnel, scope, HeldPaths(profiles));
                 }
                 catch (Exception e) { failure = e; }
                 if (failure != null)
@@ -398,13 +643,17 @@ namespace ZapretLauncher
             vpnLocked = false;
             vpnLockShown = false;
             vpnFails = 0;
+            vpnAutoRetryAt = null;
+            vpnAutoWaiting = false;
             vpnConnectedAt = DateTime.Now;
+            BeginVpnSession();
             vpnSpeeds.Clear();
             cfg.VpnHelpDone = true;   // подключились — подсказка «Как начать» больше не нужна
             cfg.VpnOn = true;
             cfg.Save();
             SetConnectionEvent(reconnecting ? "VPN переподключился" : "VPN подключён", Vpn.DisplayName(server.Name) + " · " + T(VpnInfo.ModeName(cfg.VpnMode)));
             Task check = CheckVpnTraffic();
+            if (profiles.Any(p => p.RequireExpectedIp)) StartProfileIpCheck();
         }
 
         int vpnHealthGeneration;
@@ -412,9 +661,19 @@ namespace ZapretLauncher
         int vpnVerifiedMs = -1;
         string vpnHealthIssue;
 
+        void BeginVpnSession()
+        {
+            vpnDeadChecks = 0;
+            vpnHealthDue = DateTime.Now.AddMinutes(1);
+            vpnTrafficLast = null;
+            vpnSpeedText = "";
+            RecordHomeRate("HomeVpn", homeVpnRates, null);
+        }
+
         void ResetVpnHealth()
         {
             vpnHealthGeneration++;
+            if (qualityRun != null) qualityRun.Cancel();
             vpnHealthChecking = false;
             vpnVerifiedMs = -1;
             vpnHealthIssue = null;
@@ -438,8 +697,16 @@ namespace ZapretLauncher
             vpnHealthChecking = false;
             if (quitting) return;
             vpnVerifiedMs = Vpn.Running ? ms : -1;
+            if (vpnVerifiedMs >= 0 && !VpnSwitching && cfg.VpnOn && !applyingPreset && cfg.TrialBackup == null && vpnTrialPath == null) RememberGoodVpn();
             vpnHealthIssue = vpnVerifiedMs < 0 ? ZapretLauncher.VpnHealth.Advice(before == after || AwgDirect ? null : after, false) : null;
             Log.Write(vpnHealthIssue ?? ("Проверочный запрос прошёл через VPN: " + vpnVerifiedMs + " " + T("мс")));
+            RefreshVpnHealthUi();
+        }
+
+        void RecordVpnProbe(int ms)
+        {
+            vpnVerifiedMs = ms;
+            vpnHealthIssue = ms < 0 ? ZapretLauncher.VpnHealth.Advice(null, false) : null;
             RefreshVpnHealthUi();
         }
 
@@ -454,12 +721,59 @@ namespace ZapretLauncher
             }
         }
 
+        // Переключатель показывает запрос пользователя, зелёный статус — результат проверки.
+        sealed class VpnView
+        {
+            public bool On, Ready, Verified, Cancel, Blocking;
+            public string Title, Action, Color;
+        }
+
+        VpnView VpnState()
+        {
+            bool blocked = VpnProtectionBlocking;
+            bool ready = vpnRunning && !VpnSwitching && !blocked;
+            bool cancel = vpnAutoRetryAt.HasValue && !cfg.VpnOn && !vpnRunning && !vpnLocked && !blocked;
+            bool on = vpnRunning || cfg.VpnOn || vpnLocked || blocked || cancel;
+            bool verified = ready && vpnVerifiedMs >= 0;
+            return new VpnView {
+                On = on, Ready = ready, Verified = verified, Cancel = cancel, Blocking = blocked,
+                Title = T(blocked ? "Трафик приостановлен" : verified ? "Подключён" :
+                    ready && vpnHealthChecking ? "Проверяю подключение…" :
+                    ready && vpnHealthIssue != null ? "Нет ответа через VPN" : ready ? "Туннель запущен" :
+                    cancel ? "Ожидаю восстановления" : on ? "VPN переподключается…" : "VPN выключен"),
+                Action = T(cancel ? "Отменить ожидание" : on ? "Отключить" : "Подключить"),
+                Color = blocked ? "Fail" : verified ? "Ok" : vpnHealthIssue != null ? "Fail" : on ? "Wait" : "Idle"
+            };
+        }
+
+        VpnView PaintVpnState()
+        {
+            var state = VpnState();
+            Text("HomeVpnName").Text = Text("VpnStatus").Text = state.Title;
+            Text("HomeVpnLatency").Text = state.Verified ? vpnVerifiedMs + " " + T("мс") : "";
+            E<Ellipse>("HomeVpnDot").SetResourceReference(Shape.FillProperty, state.Color);
+            E<Ellipse>("VpnDot").SetResourceReference(Shape.FillProperty, state.Color);
+            var chip = E<ToggleButton>("ChipVpn");
+            var button = E<Button>("BtnVpnToggle");
+            chip.IsChecked = state.On;
+            chip.IsEnabled = !busy && !vpnConfirming;
+            button.Content = state.Action;
+            button.IsEnabled = chip.IsEnabled && (state.On || CurrentServer != null);
+            chip.ToolTip = button.IsEnabled || state.On ? state.Action : T("Открыть VPN");
+            if (miVpn != null)
+            {
+                miVpn.Text = state.Cancel ? state.Action : T(state.On ? "Выключить VPN" : "Включить VPN");
+                miVpn.Enabled = button.IsEnabled;
+            }
+            return state;
+        }
+
         void RefreshVpnHealthUi()
         {
-            bool ready = vpnRunning && !VpnSwitching;
+            var state = PaintVpnState();
+            bool ready = state.Ready;
+            Fade(E<UIElement>("VpnCardOn"), state.Verified ? 1 : 0, TimeSpan.FromMilliseconds(180));
             bool issue = vpnHealthIssue != null;
-            Text("VpnStatus").Text = T(ready ? (vpnVerifiedMs >= 0 ? "Подключён" : "Туннель запущен")
-                : VpnProtectionBlocking ? "Трафик приостановлен" : cfg.VpnOn ? "VPN переподключается…" : "VPN выключен");
             Text("VpnHealthText").Text = ready && vpnHealthChecking ? T("Проверяю трафик через VPN…")
                 : ready && vpnVerifiedMs >= 0 ? T("Проверочный запрос прошёл через VPN") + " · " + vpnVerifiedMs + " " + T("мс")
                 : issue ? T(vpnHealthIssue) : T("Трафик через VPN ещё не проверен");
@@ -468,29 +782,59 @@ namespace ZapretLauncher
             retry.Content = T(ready ? "Повторить проверку" : "Повторить подключение");
             retry.IsEnabled = !vpnHealthChecking && !busy;
             E<Button>("BtnVpnHealthServers").Visibility = issue && cfg.VpnServers.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-            E<Ellipse>("VpnDot").SetResourceReference(Shape.FillProperty,
-                ready && vpnVerifiedMs >= 0 ? "Ok" : vpnLocked || issue ? "Fail" : ready || cfg.VpnOn ? "Wait" : "Idle");
         }
 
-        async Task StopVpn()
+        Task StopVpn()
+        {
+            return StopVpnSafely(Vpn.Stop, () => Task.Run(() => VpnFirewall.Clear()));
+        }
+
+        async Task StopVpnSafely(Func<Task> stop, Func<Task> clearProtection)
         {
             ResetVpnHealth();
+            CancelAutoWait();
+            await stop();
+            await clearProtection();
             vpnTrialPath = null;
+
             cfg.VpnOn = false;
             cfg.Save();
-            await Task.Run(() => VpnFirewall.Clear());
             vpnFirewallStartupFailed = false;
-            await Vpn.Stop();
             vpnRunning = false;
             vpnActive = null;
+            vpnConnectedAt = null;
+
             vpnLocked = false;   // выключили сами — блокировка тоже снимается
             vpnLockShown = false;
             SetConnectionEvent("VPN отключён");
+            CommitRouteDraft();
         }
+
+        bool vpnConfirming;
 
         async Task ToggleVpn()
         {
-            bool wasOn = vpnRunning || Vpn.Running || vpnLocked;   // при блокировке нажатие выключает VPN вместе с ней
+            var state = PaintVpnState();
+            if (busy || vpnConfirming || quitting || exiting) return;
+            if (state.Cancel && !Vpn.Running)
+            {
+                CancelAutoWait();
+                RefreshVpnUi();
+                return;
+            }
+            bool wasOn = state.On || Vpn.Running;
+            if (!wasOn && CurrentServer == null) { E<RadioButton>("NavVpn").IsChecked = true; return; }
+            if (wasOn && VpnFirewall.Enabled)
+            {
+                vpnConfirming = true;
+                try
+                {
+                    if (Ask(T("Отключить VPN и снять защиту? Выбранные приложения смогут выйти в интернет напрямую."),
+                        MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+                }
+                finally { vpnConfirming = false; PaintVpnState(); }
+                if (busy || quitting || exiting) return;
+            }
             VpnBusy(true);
             try
             {
@@ -503,18 +847,28 @@ namespace ZapretLauncher
         }
 
         // Пока VPN подключается — по краю карточки бежит полоска
+        bool vpnBusyShown;
         void VpnBusy(bool on)
         {
+            vpnBusyShown = on;
             Shape line = E<Shape>("VpnBusyLine");
+            if (!MotionEnabled || !WindowActive || pageIndex != 2)
+            {
+                line.BeginAnimation(Shape.StrokeDashOffsetProperty, null);
+                line.BeginAnimation(UIElement.OpacityProperty, null);
+                line.Opacity = 0;
+                return;
+            }
             if (on) line.BeginAnimation(Shape.StrokeDashOffsetProperty, new DoubleAnimation(0, -120, new Duration(TimeSpan.FromSeconds(1.2))) { RepeatBehavior = RepeatBehavior.Forever });
             DoubleAnimation fade = new DoubleAnimation(on ? 1 : 0, new Duration(TimeSpan.FromMilliseconds(200)));
-            if (!on) fade.Completed += delegate { line.BeginAnimation(Shape.StrokeDashOffsetProperty, null); };
+            if (!on) fade.Completed += delegate { if (!vpnBusyShown) line.BeginAnimation(Shape.StrokeDashOffsetProperty, null); };
             line.BeginAnimation(UIElement.OpacityProperty, fade);
         }
 
         // Подключился — карточка (уже цвета акцента) коротко вспыхивает белым
         void VpnFlash()
         {
+            if (!MotionEnabled || !WindowActive || pageIndex != 2) return;
             E<UIElement>("VpnFlash").BeginAnimation(UIElement.OpacityProperty,
                 new DoubleAnimation(0.35, 0, new Duration(TimeSpan.FromMilliseconds(700))) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
@@ -535,9 +889,18 @@ namespace ZapretLauncher
         // Ядро VPN упало, а VPN должен работать — перезапускаем (не чаще раза в 30 секунд, после двух неудач — сдаёмся)
         async Task VpnGuard()
         {
-            if (busy || quitting || vpnFirewallStartupFailed) return;
+            if (busy || quitting || vpnConfirming || vpnFirewallStartupFailed) return;
+            if (cfg.TrialBackup != null && !vpnRunning) return;
             vpnRunning = Vpn.Running;
             RefreshProtectedAppStatuses();
+            if (vpnAutoRetryAt.HasValue && cfg.VpnAutoBest && !exiting && !vpnRunning)
+            {
+                if (cfg.VpnServers.Count == 0) { CancelAutoWait(); RefreshVpnUi(); return; }
+                if (DateTime.UtcNow < vpnAutoRetryAt.Value || vpnPinging || vpnSpeedTesting) return;
+                await RunBusy(() => StartVpnOrLock(false), "VPN…");
+                RefreshVpnUi();
+                return;
+            }
             vpnLocked = !vpnRunning && (Vpn.Locked || (cfg.VpnOn && VpnFirewall.Enabled));
             if (cfg.VpnOn && VpnSwitching && !busy && !vpnRestartPending)
             {
@@ -640,6 +1003,8 @@ namespace ZapretLauncher
         {
             if (vpnFirewallStartupFailed && cfg.VpnKillSwitch) return T("Не удалось восстановить защиту VPN. Повторите подключение вручную.");
             if (VpnProtectionBlocking) return T(LockText());
+            if (VpnFirewall.IpHoldCount > 0)
+                return T("До подтверждения IP приостановлено программ") + ": " + VpnFirewall.IpHoldCount;
             if (cfg.VpnKillSwitch && cfg.VpnProtectedApps.Count > 0 && VpnFirewall.AppScope(cfg.VpnProtectedApps).Length == 0)
                 return T("Файлы защищённых программ не найдены. Укажите актуальные пути к .exe.");
             if (VpnFirewall.Enabled)
@@ -695,20 +1060,23 @@ namespace ZapretLauncher
             finally { maintainingSubscriptions = false; }
         }
 
-        async Task<bool> RefreshSubscription(VpnSubscription feed, bool add = false)
+        async Task<bool> RefreshSubscription(VpnSubscription feed, bool add = false, bool manual = false)
         {
-            if (!subscriptionDownloads.Add(feed.Url)) return false;
+            if (applyingPreset || !subscriptionDownloads.Add(feed.Url)) return false;
             try
             {
                 string info = null;
                 List<VpnServer> found = await Vpn.Parse(feed.Url, value => info = value);
-                if (quitting || exiting) return false;
+                if (quitting || exiting || applyingPreset) return false;
+                if (found.Count == 0) { Text("VpnInfo").Text = T("Список пуст. Сохранены прежние серверы."); return false; }
                 if (!cfg.VpnSubscriptions.Contains(feed))
                 {
                     if (!add) return false;
                     cfg.VpnSubscriptions.Add(feed);
                 }
                 VpnServer selected = CurrentServer;
+                if (!ReviewFeed(feed, found, manual) || exiting || quitting || applyingPreset || !cfg.VpnSubscriptions.Contains(feed)) return false;
+                pendingFeedReviews.Remove(feed.Id);
                 feed.ReplaceServers(cfg, found);
                 feed.Info = info;
                 feed.Updated = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
@@ -735,9 +1103,11 @@ namespace ZapretLauncher
 
         async Task SaveSubscriptionChanges(VpnServer previous)
         {
+            PruneServerMeasurements();
+            PruneServerHistory();
             VpnServer selected = CurrentServer;
             bool profileServersChanged = cfg.VpnOn && (appliedProfileServers ?? "") != ProfileServerFingerprint();
-            if ((previous == null ? null : previous.Link) == (selected == null ? null : selected.Link) && !profileServersChanged)
+            if ((previous == null ? null : VpnAppProfile.ServerId(previous.Link)) == (selected == null ? null : VpnAppProfile.ServerId(selected.Link)) && !profileServersChanged)
             {
                 cfg.Save();
                 RefreshVpnUi();
@@ -772,6 +1142,7 @@ namespace ZapretLauncher
         }
 
         string vpnSource;
+        bool MatchesVpnSource(VpnServer server) { return vpnSource == null || (server.SubscriptionId ?? "") == vpnSource; }
         bool vpnFavoritesOnly;
         string vpnTab;   // открытая вкладка страны в списке серверов ("" — серверы без страны)
 
@@ -797,93 +1168,8 @@ namespace ZapretLauncher
             Border tab = new Border { Child = content, CornerRadius = new CornerRadius(9), Padding = new Thickness(9, 5, 10, 5), Margin = new Thickness(0, 0, 6, 6), Cursor = Cursors.Hand, BorderThickness = new Thickness(1) };
             tab.SetResourceReference(Border.BackgroundProperty, open ? "AccentSoft" : "Card");
             tab.SetResourceReference(Border.BorderBrushProperty, open ? "Accent" : "Line");
-            tab.MouseLeftButtonUp += delegate { if (vpnTab == code) return; vpnTab = code; RefreshVpnUi(); };
+            tab.MouseLeftButtonUp += delegate { if (vpnTab == code) return; vpnTab = code; previewPaused = false; RefreshVpnUi(); };
             return tab;
-        }
-
-        Border ServerRow(VpnServer s, int index, string code)
-        {
-            bool selected = index == cfg.VpnSelected;
-            Grid row = new Grid();
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.ColumnDefinitions.Add(new ColumnDefinition());
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            FrameworkElement flag = FlagElement(code, 24, 16);
-            flag.Margin = new Thickness(0, 0, 11, 0);
-            row.Children.Add(flag);
-            VpnSubscription source = cfg.VpnSubscriptions.FirstOrDefault(feed => feed.Id == s.SubscriptionId);
-            string missing = s.MissingFromSubscription ? T("Сервер исчез из подписки") : null;
-            TextBlock name = new TextBlock { Text = Vpn.DisplayName(s.Name) + (missing == null ? "" : " · " + missing), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
-                                             ToolTip = missing ?? (source == null ? s.Link.Substring(0, s.Link.IndexOf("://") + 3) + "…" : SubscriptionTitle(source)),
-                                             Margin = new Thickness(0, 0, SpeedOf(s) > 0 ? 150 : vpnPing.ContainsKey(s.Link) ? 70 : 4, 0) };
-            if (selected) name.FontWeight = FontWeights.SemiBold;
-            Grid.SetColumn(name, 1);
-            row.Children.Add(name);
-            // качество сервера «полосками сигнала», как у Wi-Fi: 3 — быстро, 1 — медленно, пустые и красный текст — не работает
-            int ms;
-            if (vpnPing.TryGetValue(s.Link, out ms) && ms == Vpn.PingUdp)
-            {
-                // AmneziaWG проверить без подключения нельзя — это не «не работает»
-                TextBlock udp = new TextBlock { Text = T("без проверки"), FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 4, 0),
-                                                ToolTip = T("Такой сервер можно проверить, только подключившись к нему") };
-                udp.SetResourceReference(TextBlock.ForegroundProperty, "Faint");
-                Grid.SetColumn(udp, 1);
-                row.Children.Add(udp);
-            }
-            else if (vpnPing.ContainsKey(s.Link))
-            {
-                double speed = SpeedOf(s);
-                StackPanel signal = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 4, 0),
-                                                     ToolTip = (ms < 0 ? T("Сайт через этот сервер не открылся") : T("Сайт через сервер открылся за") + " " + ms + " " + T("мс")) +
-                                                               (speed > 0 ? "\n" + T("Скорость загрузки") + ": " + Formats.Mbps(speed) : speed < 0 && vpnSpeed.ContainsKey(s.Link) ? "\n" + T("Тестовый файл через этот сервер не скачался") : "") };
-                int level = ms < 0 ? 0 : ms < 400 ? 3 : ms < 900 ? 2 : 1;
-                string color = level == 3 ? "Ok" : level == 2 ? "Ok" : level == 1 ? "Wait" : "Fail";
-                TextBlock label = new TextBlock { Text = (ms < 0 ? T("не работает") : ms + " " + T("мс")) + (speed > 0 ? "  ·  " + Formats.Mbps(speed) : ""), FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0) };
-                label.SetResourceReference(TextBlock.ForegroundProperty, ms < 0 ? "Fail" : "Muted");
-                signal.Children.Add(label);
-                for (int b = 0; b < 3; b++)
-                {
-                    Rectangle bar = new Rectangle { Width = 3.5, Height = 5 + b * 3.5, RadiusX = 1.2, RadiusY = 1.2, Margin = new Thickness(0, 0, 2, 0), VerticalAlignment = VerticalAlignment.Bottom };
-                    bar.SetResourceReference(Shape.FillProperty, b < level ? color : "IconBg");
-                    signal.Children.Add(bar);
-                }
-                Grid.SetColumn(signal, 1);
-                row.Children.Add(signal);
-            }
-            Button del = new Button { Content = "", Width = 28, Height = 28, FontSize = 11, ToolTip = T("Удалить") };
-            del.SetResourceReference(FrameworkElement.StyleProperty, "IconButton");
-            del.Click += async (o, e) =>
-            {
-                e.Handled = true;
-                await RemoveVpnServers(s, null);
-            };
-            var actions = new StackPanel { Orientation = Orientation.Horizontal };
-            Button star = new Button { Content = s.Favorite ? "★" : "☆", Width = 28, Height = 28, FontSize = 17, FontFamily = SystemFonts.MessageFontFamily,
-                                       ToolTip = T(s.Favorite ? "Убрать из избранного" : "Добавить в избранное") };
-            star.SetResourceReference(FrameworkElement.StyleProperty, "IconButton");
-            if (s.Favorite) star.SetResourceReference(Control.ForegroundProperty, "Accent");
-            System.Windows.Automation.AutomationProperties.SetName(star, (string)star.ToolTip);
-            star.Click += (o, e) =>
-            {
-                e.Handled = true;
-                s.Favorite = !s.Favorite;
-                cfg.Save();
-                RefreshVpnUi();
-            };
-            actions.Children.Add(star);
-            actions.Children.Add(del);
-            Grid.SetColumn(actions, 2);
-            row.Children.Add(actions);
-            Border card = new Border { Child = row, CornerRadius = new CornerRadius(14), Padding = new Thickness(14, 7, 8, 7), Margin = new Thickness(0, 0, 0, 6), Cursor = Cursors.Hand, BorderThickness = new Thickness(1.5) };
-            card.SetResourceReference(Border.BackgroundProperty, selected ? "AccentSoft" : "Card");
-            card.SetResourceReference(Border.BorderBrushProperty, selected ? "Accent" : "Card");
-            card.MouseLeftButtonUp += async delegate
-            {
-                if (actions.IsMouseOver || cfg.VpnSelected == index) return;
-                cfg.VpnSelected = index;
-                await ApplyVpnChanges();
-            };
-            return card;
         }
 
         async Task RemoveVpnServers(VpnServer server, VpnSubscription feed)
@@ -902,6 +1188,7 @@ namespace ZapretLauncher
                 cfg.VpnServers.RemoveAll(s => s.SubscriptionId == feed.Id);
             }
             cfg.VpnSelected = VpnSubscription.Selection(cfg.VpnServers, selected);
+            if (cfg.VpnServers.Count == 0) CancelAutoWait();
             if (cfg.VpnServers.Count == 0 && cfg.VpnOn) await RunBusy(StopVpn, "VPN…");
             await SaveSubscriptionChanges(selected);
         }
@@ -957,7 +1244,7 @@ namespace ZapretLauncher
                 var buttons = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
                 var refresh = new Button { Content = T("Обновить"), Margin = new Thickness(0, 0, 4, 0) };
                 refresh.SetResourceReference(FrameworkElement.StyleProperty, "GhostButton");
-                refresh.Click += async delegate { if (cfg.VpnSubscriptions.Contains(feed)) await RefreshSubscription(feed); };
+                refresh.Click += async delegate { if (cfg.VpnSubscriptions.Contains(feed)) await RefreshSubscription(feed, false, true); };
                 var delete = new Button { Content = T("Удалить") };
                 delete.SetResourceReference(FrameworkElement.StyleProperty, "GhostButton");
                 delete.Click += async delegate

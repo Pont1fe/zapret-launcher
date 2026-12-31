@@ -59,8 +59,10 @@ namespace ZapretLauncher
                 if (!cfg.VpnApps.Contains(path, StringComparer.OrdinalIgnoreCase))
                 {
                     cfg.VpnApps.Add(path);
+                    bool mirror = cfg.PendingVpnRoutes != null && !RouteEditApps.Contains(path, StringComparer.OrdinalIgnoreCase);
+                    if (mirror) RouteEditApps.Add(path);
                     try { cfg.Save(); }
-                    catch { cfg.VpnApps.Remove(path); throw; }
+                    catch { cfg.VpnApps.Remove(path); if (mirror) RouteEditApps.Remove(path); throw; }
                 }
                 vpnTrialPath = null;
                 RefreshVpnUi();

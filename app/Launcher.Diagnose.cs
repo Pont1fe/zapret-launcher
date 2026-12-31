@@ -180,13 +180,19 @@ namespace ZapretLauncher
                      !installed ? T("не установлен") : pausedByVpn ? T("пауза на время VPN") : running ? T("работает") + " · " + T(Zapret.Title(cfg.Strategy)) : T("выключен"));
 
             // свои сайты на главной в итог не берём: проблема может быть у самого сайта, а не у обхода
-            List<string> failing = results.Where(r => !r.Ok && r.Name != Sites.Control && !cfg.MySites.Contains(r.Name)).Select(r => r.Name).ToList();
-            marks[4](failing.Count == 0 ? "ok" : "fail", failing.Count == 0 ? T("открываются") : T("не открывается") + ": " + string.Join(", ", failing.Select(T)));
+            var targets = results.Where(r => r.Name != Sites.Control && !cfg.MySites.Contains(r.Name)).ToList();
+            var failing = targets.Where(r => !r.Ok).Select(r => r.Name).ToList();
+            var http = targets.Where(r => r.Ok && !r.Available).Select(r => T(r.Name) + " · HTTP " + r.StatusCode).ToList();
+            string details = string.Join(", ", failing.Select(T).Concat(http));
+            marks[4](failing.Count > 0 ? "fail" : http.Count > 0 ? "warn" : "ok",
+                details.Length == 0 ? T("открываются") : T("не открывается") + ": " + details);
 
             // карточки на главной — по свежей проверке
             siteResults = results.Where(r => r.Name != Sites.Control).ToList();
             BuildSitePanel();
             Verdict verdict = Diagnosis.Diagnose(internet, dnsOk, cfg.SecureDns.Length > 0, installed, conflicts, running, pausedByVpn, failing, cfg.BlockedSites);
+            if (http.Count > 0 && ConnectionRepair.Succeeded(verdict))
+                verdict = new Verdict { Title = "Сайт ответил с ошибкой", Text = details + ". " + T("Повторите проверку позже. Менять стратегию пока не нужно."), Fix = "" };
             if ((cfg.VpnOn && !Vpn.Running) || ((verdict.Fix == "pick" || verdict.Fix == "start") && (pausedByVpn || vpnRunning || vpnLocked || cfg.VpnOn)))
                 verdict = new Verdict { Title = "Нужно проверить VPN", Text = "VPN включён или ожидает подключения. Проверьте сервер и маршруты VPN, затем повторите исправление.", Fix = "vpn" };
             Log.Write("Почему не работает: " + verdict.Title);
@@ -194,7 +200,7 @@ namespace ZapretLauncher
         }
 
         // Строка шага: крутится, пока идёт проверка; потом — значок итога и короткая подробность
-        static FrameworkElement StepRow(string label, List<Action<string, string>> marks)
+        FrameworkElement StepRow(string label, List<Action<string, string>> marks)
         {
             Grid row = new Grid { Margin = new Thickness(0, 6, 0, 6) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
@@ -204,7 +210,7 @@ namespace ZapretLauncher
             spin.SetResourceReference(Shape.StrokeProperty, "Accent");
             RotateTransform r = new RotateTransform();
             spin.RenderTransform = r;
-            r.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, new Duration(TimeSpan.FromSeconds(1.2))) { RepeatBehavior = RepeatBehavior.Forever });
+            if (MotionEnabled) r.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, new Duration(TimeSpan.FromSeconds(1.2))) { RepeatBehavior = RepeatBehavior.Forever });
             Ellipse dot = new Ellipse { Visibility = Visibility.Collapsed };
             TextBlock glyph = new TextBlock { FontSize = 12, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             glyph.SetResourceReference(TextBlock.FontFamilyProperty, "Icons");

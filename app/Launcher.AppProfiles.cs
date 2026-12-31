@@ -11,7 +11,25 @@ namespace ZapretLauncher
 {
     partial class Launcher
     {
-        bool comparingSteamRoutes, checkingProfileExits;
+        bool comparingSteamRoutes;
+        // Запросы одного выхода объединяем только в пределах одного подключения.
+        sealed class ProfileIpChecks
+        {
+            public bool Running;
+            readonly Dictionary<string, Task<string>> requests = new Dictionary<string, Task<string>>();
+
+            public async Task<string> Check(string server, Func<Task<string>> probe)
+            {
+                Task<string> existing;
+                if (requests.TryGetValue(server, out existing)) return await existing;
+                var request = probe();
+                requests.Add(server, request);
+                try { return await request; }
+                finally { requests.Remove(server); }
+            }
+        }
+
+        ProfileIpChecks profileIpChecks = new ProfileIpChecks();
         readonly Dictionary<VpnAppProfile, string> observedProfileIps = new Dictionary<VpnAppProfile, string>();
 
         string ProfileNetwork { get { return currentNet == null ? null : currentNet.Id; } }
@@ -57,7 +75,7 @@ namespace ZapretLauncher
             return true;
         }
 
-        async Task<bool> SetAppProfile(string app, VpnServer server, string expectedIp, string network, string[] related = null, string replacedNetwork = null)
+        async Task<bool> SetAppProfile(string app, VpnServer server, string expectedIp, string network, string[] related = null, string replacedNetwork = null, bool strict = false)
         {
             var paths = (related ?? new[] { app }).Where(path => Routes.IsAppPath(path) && File.Exists(path))
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -75,39 +93,104 @@ namespace ZapretLauncher
             }
             var next = cfg.VpnAppProfiles.Where(profile => profile != null && ((profile.Network != network && (replacedNetwork == null || profile.Network != replacedNetwork)) ||
                 !paths.Contains(profile.App, StringComparer.OrdinalIgnoreCase))).ToList();
-            next.AddRange(paths.Select(path => new VpnAppProfile { App = path, Server = id, ExpectedIp = expectedIp, Network = network }));
+            next.AddRange(paths.Select(path => new VpnAppProfile { App = path, Server = id, ExpectedIp = expectedIp, RequireExpectedIp = strict, Network = network }));
             return await SaveAppProfiles(next);
+        }
+
+        string[] HeldPaths(IEnumerable<VpnAppProfile> profiles)
+        {
+            return profiles.Where(p => {
+                string observed;
+                observedProfileIps.TryGetValue(p, out observed);
+                return p.MustBlock(observed);
+            }).Select(p => p.App).OrderBy(a => a, StringComparer.OrdinalIgnoreCase).ToArray();
         }
 
         async void StartProfileIpCheck()
         {
-            if (checkingProfileExits || VpnSwitching || busy) return;
-            var profiles = ActiveAppProfiles().Where(profile => profile.Server != VpnAppProfile.Direct).ToArray();
-            if (profiles.Length == 0) return;
-            checkingProfileExits = true;
+            var session = profileIpChecks;
+            if (session.Running || VpnSwitching || !vpnRunning || quitting || exiting) return;
+            var groups = ActiveAppProfiles().Where(p => p.Server != VpnAppProfile.Direct)
+                .GroupBy(p => p.Server).OrderByDescending(g => g.Any(p => p.RequireExpectedIp)).Select(g => g.ToArray());
+            var queue = new Queue<VpnAppProfile[]>(groups);
+            int revision = vpnRouteRevision;
+            session.Running = true;
             try
             {
-                foreach (var group in profiles.GroupBy(profile => profile.Server))
+                Func<Task> worker = async delegate
                 {
-                    if (busy || quitting || exiting || !vpnRunning || VpnSwitching) break;
-                    string ip = await Vpn.ReadProfileExit(group.First().App);
-                    foreach (var profile in group) RecordProfileIp(profile, ip);
-                }
+                    while (queue.Count > 0 && session == profileIpChecks && !quitting && !exiting &&
+                           vpnRunning && !VpnSwitching && revision == vpnRouteRevision)
+                    {
+                        var group = queue.Dequeue();
+                        try { await CheckProfileGroup(group); }
+                        catch (Exception e) { Log.Write("VPN: " + Report.SanitizeVpn(e.Message, cfg)); }
+                    }
+                };
+                await Task.WhenAll(Enumerable.Range(0, Math.Min(4, queue.Count)).Select(i => worker()).ToArray());
             }
-            catch (Exception error) { Log.Write("VPN: проверка внешнего IP — " + error.Message); }
-            finally { checkingProfileExits = false; }
+            catch (Exception error) { Log.Write("VPN: " + Report.SanitizeVpn(error.Message, cfg)); }
+            finally { session.Running = false; }
         }
 
-        void RecordProfileIp(VpnAppProfile profile, string ip)
+        Task<string> CheckProfileGroup(VpnAppProfile[] group)
         {
-            if (ip == null || !ActiveAppProfiles().Contains(profile)) return;
-            string previous;
-            observedProfileIps.TryGetValue(profile, out previous);
-            observedProfileIps[profile] = ip;
-            if (previous == ip) return;
-            string issue = profile.ExpectedIp != null && profile.ExpectedIp != ip ? T("Выходной IP не совпадает с ожидаемым")
-                : previous != null ? T("Выходной IP изменился") : null;
-            if (issue != null) Notify(Path.GetFileName(profile.App) + " · " + issue);
+            if (group.Length == 0) return Task.FromResult<string>(null);
+            return profileIpChecks.Check(group[0].Server, () => ProbeProfileGroup(group));
+        }
+
+        async Task<string> ProbeProfileGroup(VpnAppProfile[] group)
+        {
+            var session = profileIpChecks;
+            string ip = null;
+            int revision = vpnRouteRevision;
+            if (!vpnRunning || VpnSwitching) return null;
+            try { ip = await Vpn.ReadProfileExit(group[0].App); }
+            catch (Exception) { Log.Write("VPN: " + T("Проверка выхода не ответила")); }
+            if (revision != vpnRouteRevision || session != profileIpChecks || !vpnRunning || VpnSwitching || quitting || exiting) return null;
+            var active = ActiveAppProfiles();
+            var changed = group.Where(p => active.Contains(p)).ToArray();
+            if (changed.Length == 0) return null;
+            var before = HeldPaths(active);
+            foreach (var p in changed)
+            {
+                string last;
+                observedProfileIps.TryGetValue(p, out last);
+                observedProfileIps[p] = ip;
+                if (p.RequireExpectedIp || ip == null || last == ip) continue;
+                if (p.ExpectedIp != null && p.ExpectedIp != ip) Notify(Path.GetFileName(p.App) + " · " + T("Выходной IP не совпадает с ожидаемым"));
+                else if (last != null) Notify(Path.GetFileName(p.App) + " · " + T("Выходной IP изменился"));
+            }
+            var held = HeldPaths(active);
+            if (!before.SequenceEqual(held))
+            {
+                Exception filterError = null;
+                try
+                {
+                    ulong tunnel = VpnFirewall.TunnelLuid();
+                    if (tunnel == 0) throw new InvalidOperationException(T("Адаптер VPN недоступен"));
+                    VpnFirewall.ApplyWithHolds(true, tunnel, ProtectedVpnPaths(cfg.VpnKillSwitch, active), held);
+                }
+                catch (Exception failure)
+                {
+                    filterError = failure;
+                    foreach (var p in changed) observedProfileIps.Remove(p);
+                    Notify(T("Не удалось обновить блокировку IP. Проверьте защиту VPN."));
+                }
+                if (filterError != null)
+                {
+                    // Если Windows отклонила новую блокировку, закрываем туннель вместе со старым разрешением.
+                    if (held.Except(before).Any())
+                    {
+                        LockVpn(T("Не удалось обновить блокировку IP. Проверьте защиту VPN."));
+                        await Vpn.Stop();
+                    }
+                    throw filterError;
+                }
+                foreach (var path in held.Except(before)) Notify(Path.GetFileName(path) + " · " + T("IP не подтверждён. Трафик приостановлен."));
+                foreach (var path in before.Except(held)) Notify(Path.GetFileName(path) + " · " + T("IP подтверждён. Доступ восстановлен."));
+            }
+            return ip;
         }
 
         TextBlock AppProfileText(string text, bool title = false)
@@ -147,9 +230,10 @@ namespace ZapretLauncher
             content.Children.Add(form);
             var available = new VpnServer[] { null }.Concat(ProfileServers()).ToArray();
             var serverBox = new ComboBox { SelectedIndex = 0, MinHeight = 30,
-                ItemsSource = available.Select(server => server == null ? T("Напрямую") : Vpn.DisplayName(server.Name)).ToArray() };
+                ItemsSource = available.Select(server => server == null ? T("Напрямую") : ServerTitle(server)).ToArray() };
             var scope = new CheckBox { Content = currentNet == null ? T("Сеть не определена") : T("Только для этой сети") + " · " + currentNet.Name,
                 IsEnabled = currentNet != null };
+            var strict = new CheckBox { Content = T("Блокировать программу, пока ожидаемый IP не подтверждён"), IsEnabled = false };
             var expected = new TextBox { MinHeight = 32, IsEnabled = false };
             expected.SetResourceReference(FrameworkElement.StyleProperty, "InputBox");
             var choose = AppProfileButton("Выбрать программу (.exe)…");
@@ -172,9 +256,10 @@ namespace ZapretLauncher
             AddProfileField(form, choose);
             form.Children.Add(selected);
             AddProfileField(form, serverBox);
-            serverBox.SelectionChanged += delegate { expected.IsEnabled = serverBox.SelectedIndex > 0; };
+            serverBox.SelectionChanged += delegate { strict.IsEnabled = expected.IsEnabled = serverBox.SelectedIndex > 0; };
             form.Children.Add(AppProfileText(T("Ожидаемый внешний IP (необязательно)")));
             AddProfileField(form, expected);
+            AddProfileField(form, strict);
             AddProfileField(form, scope);
             form.Children.Add(status);
             var footer = new WrapPanel();
@@ -191,7 +276,7 @@ namespace ZapretLauncher
                 {
                     var server = available.Skip(1).FirstOrDefault(item => VpnAppProfile.ServerId(item.Link) == profile.Server);
                     string route = profile.Server == VpnAppProfile.Direct ? T("Напрямую")
-                        : server == null ? T("Сервер отсутствует · трафик приостановлен при включённом VPN") : Vpn.DisplayName(server.Name);
+                        : server == null ? T("Сервер отсутствует · трафик приостановлен при включённом VPN") : ServerTitle(server);
                     string network = profile.Network == null ? T("Все сети") : profile.Network == ProfileNetwork
                         ? T("Текущая сеть") : profile.Network.StartsWith("wifi:", StringComparison.Ordinal)
                         ? T("Требуется привязка к сети Wi-Fi") : T("Другая сеть");
@@ -214,6 +299,7 @@ namespace ZapretLauncher
                         selected.Text = path;
                         serverBox.SelectedIndex = server != null ? Array.IndexOf(available, server) : profile.Server == VpnAppProfile.Direct ? 0 : -1;
                         expected.Text = profile.ExpectedIp ?? "";
+                        strict.IsChecked = profile.RequireExpectedIp;
                         scope.IsChecked = profile.Network != null;
                         action.IsEnabled = true;
                     };
@@ -228,6 +314,7 @@ namespace ZapretLauncher
                         };
                         string last;
                         if (observedProfileIps.TryGetValue(profile, out last)) showIp(last);
+                        if (profile.RequireExpectedIp && profile.MustBlock(last)) ipStatus.Text = T("IP не подтверждён. Доступ откроется после проверки.");
                         var check = AppProfileButton("Проверить внешний IP");
                         check.IsEnabled = vpnRunning && !VpnSwitching;
                         check.Click += async delegate
@@ -236,9 +323,15 @@ namespace ZapretLauncher
                             ipStatus.Text = T("Проверяю…");
                             try
                             {
-                                string ip = await Vpn.ReadProfileExit(profile.App);
-                                RecordProfileIp(profile, ip);
+                                var session = profileIpChecks;
+                                string ip = await CheckProfileGroup(ActiveAppProfiles().Where(p => p.Server == profile.Server).ToArray());
+                                if (session != profileIpChecks || VpnSwitching || !vpnRunning)
+                                {
+                                    ipStatus.Text = T("Подключение изменилось");
+                                    return;
+                                }
                                 showIp(ip);
+                                if (profile.MustBlock(ip)) ipStatus.Text = T("IP не подтверждён. Доступ откроется после проверки.");
                             }
                             catch (Exception error) { ipStatus.Text = error.Message; }
                             finally { check.IsEnabled = vpnRunning && !VpnSwitching; }
@@ -267,7 +360,8 @@ namespace ZapretLauncher
                 if (index < 0) { status.Text = T("Выберите доступный сервер."); return; }
                 string ip = index == 0 ? "" : expected.Text.Trim();
                 string normalized = ip.Length == 0 ? null : VpnAppProfile.NormalizeIp(ip);
-                if (ip.Length > 0 && normalized == null) { status.Text = T("Введите действительный IPv4 или IPv6."); return; }
+                bool guard = index > 0 && strict.IsChecked == true;
+                if ((guard || ip.Length > 0) && normalized == null) { status.Text = T("Введите действительный IPv4 или IPv6."); return; }
                 string network = scope.IsChecked == true ? ProfileNetwork : null;
                 if (scope.IsChecked == true && network == null) { status.Text = T("Текущая сеть не определена."); return; }
                 bool rebind = network != null && currentNet != null && editingNetwork == currentNet.LegacyId && editingNetwork != null;
@@ -279,7 +373,7 @@ namespace ZapretLauncher
                 content.IsEnabled = false;
                 try
                 {
-                    if (await SetAppProfile(path, available[index], normalized, network, null, rebind ? editingNetwork : null))
+                    if (await SetAppProfile(path, available[index], normalized, network, null, rebind ? editingNetwork : null, guard))
                     {
                         editingNetwork = network;
                         status.Text = AppProfileSaveStatus();
@@ -351,7 +445,7 @@ namespace ZapretLauncher
                         save.IsEnabled = network != null && result.Milliseconds >= 0;
                         DockPanel.SetDock(save, Dock.Right);
                         row.Children.Add(save);
-                        string name = result.Server == null ? T("Напрямую") : Vpn.DisplayName(result.Server.Name);
+                        string name = result.Server == null ? T("Напрямую") : ServerTitle(result.Server);
                         row.Children.Add(AppProfileText(name + " · " + (result.Milliseconds < 0 ? T("Не загрузился") : result.Milliseconds + " " + T("мс"))));
                         rows.Children.Add(row);
                         save.Click += async (sender, args) =>

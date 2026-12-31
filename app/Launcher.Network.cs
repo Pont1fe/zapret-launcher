@@ -103,7 +103,7 @@ namespace ZapretLauncher
             if (!dns)
                 info.Text = d + ": " + T("домен не найден (DNS). Если сайт существует, провайдер может подменять DNS — включите «Защищённый DNS» в настройках.");
             else if (r.Ok)
-                info.Text = d + ": " + T("открывается") + " — " + r.Ms + " " + T("мс") + (r.TcpMs >= 0 ? ", TCP " + r.TcpMs + " " + T("мс") : "") + " (" + state + ")";
+                info.Text = d + ": " + (r.Available ? T("открывается") : "HTTP " + r.StatusCode) + " — " + r.Ms + " " + T("мс") + (r.TcpMs >= 0 ? ", TCP " + r.TcpMs + " " + T("мс") : "") + " (" + state + ")";
             else
                 info.Text = d + ": " + T("не открывается") + " (" + state + "). " +
                     (listed ? T("Сайт уже в списке — попробуйте подобрать стратегию.") : Zapret.Running ? T("Нажмите «Добавить», чтобы обходить его, и проверьте снова.") : T("Включите обход и проверьте снова."));
@@ -251,7 +251,7 @@ namespace ZapretLauncher
             else if (r == null) { color = "Idle"; https = running ? T("не проверялось") : pausedByVpn ? T("пауза") : T("обход выключен"); tcp = " "; }
             else
             {
-                color = r.Ok ? "Ok" : "Fail";
+                color = r.Available ? "Ok" : r.Ok ? "Wait" : "Fail";
                 https = r.Ok ? "HTTPS " + r.Ms + " " + T("мс") : T("не открывается");
                 tcp = r.TcpMs >= 0 ? "TCP " + r.TcpMs + " " + T("мс") : "TCP —";
             }
@@ -263,6 +263,8 @@ namespace ZapretLauncher
             if (!window.IsVisible) { UpdateFlyout(); return; }
             if (cfg.MySites.Count > 0) FetchFavicons();
             UniformGrid panel = E<UniformGrid>("SitePanel");
+            foreach (var old in shimmeringCards) old.BeginAnimation(UIElement.OpacityProperty, null);
+            shimmeringCards.Clear();
             panel.Children.Clear();
             bool stagger = animateCards && !siteChecking;
             animateCards = false;
@@ -289,7 +291,8 @@ namespace ZapretLauncher
 
                 TextBlock status = new TextBlock
                 {
-                    Text = r == null || siteChecking ? https : T(r.Ok ? "Доступен" : blocked ? "Заблокирован" : "Недоступен"),
+                    Text = r == null || siteChecking ? https : r.Ok && !r.Available ? "HTTP " + r.StatusCode :
+                        T(r.Ok ? "Доступен" : blocked ? "Заблокирован" : "Недоступен"),
                     FontSize = 15, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 10, 0, 0),
                     TextTrimming = TextTrimming.CharacterEllipsis
                 };
@@ -314,6 +317,13 @@ namespace ZapretLauncher
                 var timing = new TextBlock { Text = https + "  ·  " + tcp, TextWrapping = TextWrapping.Wrap, FontSize = 11 };
                 timing.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
                 measurements.Children.Add(timing);
+                if (site == "Discord")
+                {
+                    var trace = AppProfileButton("Проверить соединения Discord");
+                    trace.ToolTip = T("Карточка проверяет API Discord. Откройте соединения во время звонка, чтобы увидеть маршрут UDP.");
+                    trace.Click += delegate { ShowAppTrace("Discord.exe"); };
+                    measurements.Children.Add(trace);
+                }
                 List<int> history;
                 int? delta = siteHistory.TryGetValue(site, out history) ? Home.SpeedDelta(history) : null;
                 if (delta.HasValue && Math.Abs(delta.Value) >= 5)
@@ -340,8 +350,8 @@ namespace ZapretLauncher
                 card.SetResourceReference(Border.BackgroundProperty, "CardRaised");
                 card.SetResourceReference(Border.BorderBrushProperty, "CardEdge");
                 card.BorderThickness = new Thickness(1);
-                if (siteChecking) Shimmer(card);
-                else if (stagger) AppearLater(card, n);
+                if (siteChecking) { shimmeringCards.Add(card); if (HomeMotionActive) Shimmer(card); }
+                else if (stagger && HomeMotionActive) AppearLater(card, n);
                 FrameworkElement item = LiftOnHover(card, Home.SiteUrl(site), site, blocked ? (Action)OpenVpnRoutes : null, details);
                 if (blocked) item.ToolTip = T("Провайдер блокирует этот сайт по адресу — ни одна стратегия zapret его не открыла. Нажмите, чтобы пустить его через VPN");
                 panel.Children.Add(item);
@@ -366,6 +376,7 @@ namespace ZapretLauncher
         {
             string state = cardState ?? "off";
             List<SiteResult> res = siteResults == null ? null : siteResults.Where(r => VisibleSites().Contains(r.Name)).ToList();
+            HomeAdvice(res);
             System.Globalization.CultureInfo culture = new System.Globalization.CultureInfo(I18n.English ? "en-US" : "ru-RU");
             Text("GreetDate").Text = DateTime.Now.ToString(I18n.English ? "dddd, MMMM d" : "dddd, d MMMM", culture);
             // пока лаунчер занят (включает обход, подбирает, обновляется), состояние бывает «выключен» — оставляем прежний итог
@@ -395,10 +406,11 @@ namespace ZapretLauncher
             VpnServer s = CurrentServer;
             int ping;
             bool hasPing = s != null && vpnPing.TryGetValue(s.Link, out ping) && ping >= 0;
-            string server = s == null ? "" : Vpn.DisplayName(s.Name);
-            Text("IllVpnTitle").Text = T(s == null ? "VPN не настроен" : vpnRunning ? "VPN под рукой" : cfg.VpnOn ? "Подключение…" : "VPN выключен");
-            Text("IllVpnSub").Text = s == null ? T("Добавьте ключ — выбранные сайты пойдут через VPN") : server + (cfg.VpnOn && !vpnRunning ? "" : " · " + T(vpnRunning ? "только выбранные сайты" : "включается в один клик"));
-            E<FrameworkElement>("IllVpnBadge").Visibility = vpnRunning && hasPing ? Visibility.Visible : Visibility.Collapsed;
+            string server = s == null ? "" : ServerTitle(s);
+            var vpn = PaintVpnState();
+            Text("IllVpnTitle").Text = s == null && !vpn.On ? T("VPN не настроен") : vpn.Title;
+            Text("IllVpnSub").Text = s == null ? T("Добавьте ключ — выбранные сайты пойдут через VPN") : server + " · " + T(VpnInfo.ModeName(cfg.VpnMode));
+            E<FrameworkElement>("IllVpnBadge").Visibility = vpn.Verified && hasPing ? Visibility.Visible : Visibility.Collapsed;
             if (hasPing) Text("IllVpnBadgeText").Text = vpnPing[s.Link].ToString();
 
             // сторож
@@ -414,23 +426,14 @@ namespace ZapretLauncher
                 flag.Child = code == null ? null : FlagElement(code, 22, 15);
                 flag.Visibility = code == null ? Visibility.Collapsed : Visibility.Visible;
             }
-            bool ready = vpnRunning && !VpnSwitching;
-            bool blocking = VpnProtectionBlocking;
-            string status = blocking ? "Трафик приостановлен"
-                : ready ? (vpnVerifiedMs >= 0 ? "Подключён" : "Туннель запущен") : cfg.VpnOn ? "VPN переподключается…" : "Выключен";
-            Text("HomeVpnName").Text = T(status);
-            E<Ellipse>("HomeVpnDot").SetResourceReference(Shape.FillProperty,
-                blocking || vpnHealthIssue != null ? "Fail" : ready ? (vpnVerifiedMs >= 0 ? "Ok" : "Wait") : cfg.VpnOn ? "Wait" : "Idle");
-            Text("HomeVpnInfo").Text = s == null ? T("Сервер не добавлен") : server;
+            bool blocking = vpn.Blocking;
+            Text("HomeVpnInfo").Text = s == null ? T("Сервер не добавлен") : server + " · " + T(VpnInfo.ModeName(cfg.VpnMode));
             Text("HomeVpnProtection").Text = VpnProtectionStatus();
             Text("HomeVpnProtection").SetResourceReference(TextBlock.ForegroundProperty,
-                blocking ? "Wait" : VpnFirewall.Enabled ? "Ok" : "Muted");
-            E<ToggleButton>("ChipVpn").IsChecked = ready;
-            E<ToggleButton>("ChipVpn").IsEnabled = !busy;
-            E<Button>("BtnVpnToggle").IsEnabled = s != null && !busy;
+                blocking || VpnFirewall.IpHoldCount > 0 ? "Wait" : VpnFirewall.Enabled ? "Ok" : "Muted");
             E<ToggleButton>("HomeBypassToggle").IsEnabled = !busy && !picking;
             UpdateIllustrations();
-            UpdateMascot(MascotMood(state, siteChecking, busy || picking, res));
+            PaintHomeHero(state, res, vpn);
         }
 
         // Картинки на карточках главной показывают состояние: сторож спит — щит бледный и «zZ»; VPN выключен — глобус серый,
@@ -452,11 +455,11 @@ namespace ZapretLauncher
             E<Ellipse>("IllVpnCircle").SetResourceReference(Shape.FillProperty, vpnRunning || connecting ? "AccentSoft" : "IconBg");
             Text("IllVpnGlobe").SetResourceReference(TextBlock.ForegroundProperty, vpnRunning || connecting ? "Accent" : "Faint");
             UIElement spin = E<UIElement>("IllVpnSpin");
-            if (Spin(spin, connecting, ref illVpnSpinning, 2.4)) Fade(spin, connecting ? 1 : 0, TimeSpan.FromMilliseconds(200));
+            if (Spin(spin, connecting && HomeMotionActive, ref illVpnSpinning, 2.4)) Fade(spin, illVpnSpinning ? 1 : 0, TimeSpan.FromMilliseconds(200));
 
             TextBlock check = Text("IllStratCheck");
             check.Text = picking ? "" : "";
-            Spin(check, picking, ref illStratSpinning, 1.2);
+            Spin(check, picking && HomeMotionActive, ref illStratSpinning, 1.2);
             if (picking)
             {
                 Text("IllStratTitle").Text = T("Идёт подбор");
@@ -624,6 +627,7 @@ namespace ZapretLauncher
             Duration d = new Duration(TimeSpan.FromMilliseconds(160));
             Action<bool> lift = up =>
             {
+                if (!HomeMotionActive) { tr.BeginAnimation(TranslateTransform.YProperty, null); under.BeginAnimation(UIElement.OpacityProperty, null); return; }
                 tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(up ? -3 : 0, d) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
                 under.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(up ? 1 : rest, d));
             };
@@ -642,8 +646,8 @@ namespace ZapretLauncher
         // Появление карточек по очереди: лёгкое затухание и сдвиг снизу
         static void AppearLater(FrameworkElement e, int index)
         {
-            TimeSpan delay = TimeSpan.FromMilliseconds(70 * index);
-            Duration d = new Duration(TimeSpan.FromMilliseconds(260));
+            TimeSpan delay = TimeSpan.FromMilliseconds(index == 0 ? 0 : index == 1 ? 46 : 84);
+            Duration d = new Duration(TimeSpan.FromMilliseconds(190));
             IEasingFunction ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             TranslateTransform tr = new TranslateTransform(0, 10);
             e.RenderTransform = tr;

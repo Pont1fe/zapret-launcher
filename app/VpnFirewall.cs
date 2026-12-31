@@ -27,13 +27,15 @@ namespace ZapretLauncher
         {
             public readonly string Signature;
             public readonly string[] Apps;
+            public readonly string[] Held;
             public readonly ulong Tunnel;
 
-            public AppliedPolicy(string signature, string[] apps, ulong tunnel)
+            public AppliedPolicy(string signature, string[] apps, ulong tunnel, string[] held)
             {
                 Signature = signature;
                 Apps = apps;
                 Tunnel = tunnel;
+                Held = held.Where(path => apps.Contains(path, StringComparer.OrdinalIgnoreCase)).ToArray();
             }
         }
 
@@ -42,6 +44,20 @@ namespace ZapretLauncher
         const int FilterSlots = 4 * MaxApps; // Two address families, up to two filters per app.
         public static bool Enabled { get { var policy = applied; return policy != null && policy.Apps.Length > 0; } }
         internal static bool AllowsTunnel { get { var policy = applied; return policy != null && policy.Tunnel != 0; } }
+        internal static int IpHoldCount { get { var policy = applied; return policy == null ? 0 : policy.Held.Length; } }
+
+        internal static string[] PausedApps(bool running)
+        {
+            var policy = applied;
+            if (policy == null) return new string[0];
+            return (string[])(running && policy.Tunnel != 0 ? policy.Held : policy.Apps).Clone();
+        }
+
+        internal static bool HeldForIp(string path)
+        {
+            var policy = applied;
+            return policy != null && policy.Held.Contains(path, StringComparer.OrdinalIgnoreCase);
+        }
 
         internal static bool CoversApps(string[] paths)
         {
@@ -118,15 +134,20 @@ namespace ZapretLauncher
 
         public static void ApplyScoped(bool enabled, ulong tunnel, string[] scope)
         {
-            lock (PolicyLock) ApplyCore(enabled, tunnel, scope);
+            ApplyWithHolds(enabled, tunnel, scope, new string[0]);
         }
 
-        static void ApplyCore(bool enabled, ulong tunnel, string[] scope)
+        internal static void ApplyWithHolds(bool enabled, ulong tunnel, string[] scope, string[] held)
+        {
+            lock (PolicyLock) ApplyCore(enabled, tunnel, scope, held);
+        }
+
+        static void ApplyCore(bool enabled, ulong tunnel, string[] scope, string[] held)
         {
             if (enabled && (scope == null || scope.Length == 0 || scope.Length > MaxApps || scope.Any(path => !Routes.IsAppPath(path))))
                 throw new ArgumentException("Защите нужны полные пути к 1–31 программе (.exe).", "scope");
-            string signature = enabled ? "True:" + tunnel + ":" + string.Join("|", scope) : "False";
-            if (tunnel == 0 && applied != null && signature == applied.Signature) return;
+            string signature = enabled ? "True:" + tunnel + ":" + string.Join("|", scope) + ":hold:" + string.Join("|", held) : "False";
+            if (applied != null && signature == applied.Signature && (tunnel == 0 || held.Length > 0)) return;
             IntPtr engine;
             Check(FwpmEngineOpen0(null, 10, IntPtr.Zero, IntPtr.Zero, out engine));
             try
@@ -143,12 +164,13 @@ namespace ZapretLauncher
                         int id = 0;
                         foreach (Guid addressFamily in Layers)
                         {
-                            foreach (string path in scope) AddApp(engine, ref id, addressFamily, path, tunnel);
+                            foreach (string path in scope) AddApp(engine, ref id, addressFamily, path, held.Contains(path, StringComparer.OrdinalIgnoreCase) ? 0UL : tunnel);
                         }
                     }
                     else { Guid key = SubLayer; uint rc = FwpmSubLayerDeleteByKey0(engine, ref key); if (rc != 0x80320007) Check(rc); }
                     Check(FwpmTransactionCommit0(engine));
-                    applied = new AppliedPolicy(signature, enabled ? (string[])scope.Clone() : new string[0], enabled ? tunnel : 0);
+                    applied = new AppliedPolicy(signature, enabled ? (string[])scope.Clone() : new string[0],
+                        enabled ? tunnel : 0, enabled ? held : new string[0]);
                 }
                 catch { FwpmTransactionAbort0(engine); throw; }
             }

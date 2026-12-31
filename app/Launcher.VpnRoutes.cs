@@ -187,6 +187,7 @@ namespace ZapretLauncher
                     RunningProtectionAlternatives(path).Any(actual => !VpnFirewall.CoversApps(new[] { actual })) ? "Обнаружен другой путь к программе" :
                     !File.Exists(path) ? "Файл перемещён или отсутствует" :
                     !VpnFirewall.CoversApps(new[] { path }) ? "Защита не применена" :
+                    VpnFirewall.HeldForIp(path) ? "Ожидается подтверждение IP" :
                     VpnProtectionBlocking ? "Трафик приостановлен" : "Защищена";
                 entry.Value.Text = T(state);
             }
@@ -208,7 +209,7 @@ namespace ZapretLauncher
 
         async Task<bool> AddVpnListItems(string raw)
         {
-            List<string> list = VpnSitesKind ? cfg.VpnDomains : cfg.VpnApps;
+            List<string> list = VpnSitesKind ? RouteEditDomains : RouteEditApps;
             List<string> added = new List<string>(), bad = new List<string>();
             int found = 0;
             IEnumerable<string> parts = SitePresets.SplitItems(raw, VpnSitesKind);
@@ -226,14 +227,14 @@ namespace ZapretLauncher
                                                  "Уже есть в списке", " ");
             if (added.Count == 0) return false;
             list.AddRange(added);
-            await ApplyVpnChanges();
+            await SaveRouteEdit();
             return true;
         }
 
         // ---------- Экспорт и импорт маршрутов (сам файл — Routes) ----------
         void ExportRoutes()
         {
-            if (cfg.VpnDomains.Count + cfg.VpnApps.Count == 0) { Text("VpnListInfo").Text = T("Список пуст — сохранять нечего"); return; }
+            if (RouteEditDomains.Count + RouteEditApps.Count == 0) { Text("VpnListInfo").Text = T("Список пуст — сохранять нечего"); return; }
             Microsoft.Win32.SaveFileDialog dlg = new Microsoft.Win32.SaveFileDialog
             {
                 Title = T("Сохранить маршруты VPN"), FileName = "zapret-launcher-routes.txt", DefaultExt = ".txt",
@@ -242,8 +243,8 @@ namespace ZapretLauncher
             if (dlg.ShowDialog(window) != true) return;
             try
             {
-                File.WriteAllText(dlg.FileName, Routes.RoutesFile(cfg.VpnDomains, cfg.VpnApps), new System.Text.UTF8Encoding(true));
-                Text("VpnListInfo").Text = T("Маршруты сохранены") + " — " + T("Сайты") + ": " + cfg.VpnDomains.Count + ", " + T("Программы") + ": " + cfg.VpnApps.Count;
+                File.WriteAllText(dlg.FileName, Routes.RoutesFile(RouteEditDomains, RouteEditApps), new System.Text.UTF8Encoding(true));
+                Text("VpnListInfo").Text = T("Маршруты сохранены") + " — " + T("Сайты") + ": " + RouteEditDomains.Count + ", " + T("Программы") + ": " + RouteEditApps.Count;
                 Log.Write("VPN: маршруты сохранены в " + System.IO.Path.GetFileName(dlg.FileName));
             }
             catch (Exception e) { Ask(T("Не удалось сохранить файл: ") + e.Message, MessageBoxButton.OK, MessageBoxImage.Error); }
@@ -255,27 +256,27 @@ namespace ZapretLauncher
             if (raw == null) return;
             List<string> domains = new List<string>(), apps = new List<string>(), bad = new List<string>();
             Routes.SplitRoutes(raw, domains, apps, bad);
-            List<string> newDomains = domains.Where(d => !cfg.VpnDomains.Contains(d, StringComparer.OrdinalIgnoreCase)).ToList();
-            List<string> newApps = apps.Where(a => !cfg.VpnApps.Contains(a, StringComparer.OrdinalIgnoreCase)).ToList();
+            List<string> newDomains = domains.Where(d => !RouteEditDomains.Contains(d, StringComparer.OrdinalIgnoreCase)).ToList();
+            List<string> newApps = apps.Where(a => !RouteEditApps.Contains(a, StringComparer.OrdinalIgnoreCase)).ToList();
             string info = newDomains.Count + newApps.Count > 0
                 ? T("Добавлено") + " — " + T("Сайты") + ": " + newDomains.Count + ", " + T("Программы") + ": " + newApps.Count
                 : domains.Count + apps.Count > 0 ? T("Всё из файла уже есть в списке") : T("В файле не нашлось сайтов и программ");
             if (bad.Count > 0) info += ". " + T("Не распознано") + ": " + string.Join(", ", bad.Take(5)) + (bad.Count > 5 ? " (+" + (bad.Count - 5) + ")" : "");
             Text("VpnListInfo").Text = info;
             if (newDomains.Count + newApps.Count == 0) return;
-            cfg.VpnDomains.AddRange(newDomains);
-            cfg.VpnApps.AddRange(newApps);
+            RouteEditDomains.AddRange(newDomains);
+            RouteEditApps.AddRange(newApps);
             Log.Write("VPN: маршруты загружены из файла: " + string.Join(", ", newDomains.Concat(newApps)));
-            await ApplyVpnChanges();
+            await SaveRouteEdit();
         }
 
         async Task ToggleVpnPreset(SitePreset p)
         {
-            if (SitePresets.IsOn(p, cfg.VpnDomains))
+            if (SitePresets.IsOn(p, RouteEditDomains))
             {
-                HashSet<string> domains = SitePresets.RemovalSet(p, cfg.VpnDomains, false), apps = SitePresets.RemovalSet(p, cfg.VpnDomains, true);
-                cfg.VpnDomains.RemoveAll(domains.Contains);
-                cfg.VpnApps.RemoveAll(apps.Contains);
+                HashSet<string> domains = SitePresets.RemovalSet(p, RouteEditDomains, false), apps = SitePresets.RemovalSet(p, RouteEditDomains, true);
+                RouteEditDomains.RemoveAll(domains.Contains);
+                RouteEditApps.RemoveAll(apps.Contains);
                 Log.Write("VPN: набор «" + p.Name + "» убран из маршрутов");
             }
             else
@@ -283,15 +284,15 @@ namespace ZapretLauncher
                 AddPresetToVpn(p);
                 Log.Write("VPN: набор «" + p.Name + "» теперь идёт через VPN");
             }
-            await ApplyVpnChanges();
+            await SaveRouteEdit();
         }
 
         void AddPresetToVpn(SitePreset p)
         {
             foreach (string d in p.Domains)
-                if (!cfg.VpnDomains.Contains(d, StringComparer.OrdinalIgnoreCase)) cfg.VpnDomains.Add(d);
+                if (!RouteEditDomains.Contains(d, StringComparer.OrdinalIgnoreCase)) RouteEditDomains.Add(d);
             foreach (string app in p.Apps)
-                if (!cfg.VpnApps.Contains(app, StringComparer.OrdinalIgnoreCase)) cfg.VpnApps.Add(app);
+                if (!RouteEditApps.Contains(app, StringComparer.OrdinalIgnoreCase)) RouteEditApps.Add(app);
         }
 
         // ---------- Журнал соединений ----------
@@ -362,6 +363,13 @@ namespace ZapretLauncher
                                                 Text = T("соединений") + ": " + a.Count + " · " + ConnectionRouteLabel(a.Route) };
                 sub.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
                 title.Children.Add(sub);
+                if (!string.IsNullOrEmpty(a.Path) || !string.IsNullOrEmpty(a.Name))
+                {
+                    var explain = AppProfileButton("Почему этот маршрут?");
+                    explain.HorizontalAlignment = HorizontalAlignment.Left;
+                    explain.Click += delegate { ShowAppTrace(string.IsNullOrEmpty(a.Path) ? a.Name : a.Path); };
+                    title.Children.Add(explain);
+                }
                 Grid.SetColumn(title, 1);
                 head.Children.Add(title);
                 TextBlock total = new TextBlock { Text = Formats.Bytes(a.Bytes), FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
@@ -477,7 +485,7 @@ namespace ZapretLauncher
 
         List<string> UncoveredBlockedSites()
         {
-            return cfg.BlockedSites.Where(s => Routes.BlockedPreset(s) != null && !SitePresets.IsOn(Routes.BlockedPreset(s), cfg.VpnDomains)).ToList();
+            return cfg.BlockedSites.Where(s => Routes.BlockedPreset(s) != null && !SitePresets.IsOn(Routes.BlockedPreset(s), RouteEditDomains)).ToList();
         }
 
         async Task AddBlockedToVpn()
@@ -487,7 +495,7 @@ namespace ZapretLauncher
                 AddPresetToVpn(Routes.BlockedPreset(site));
                 Log.Write(site + " теперь идёт через VPN");
             }
-            await ApplyVpnChanges();
+            await SaveRouteEdit();
         }
 
         // Результат последней проверки сервера: мс; -1 — не работает; Vpn.PingUdp — проверить нельзя; null — ещё не проверяли
@@ -497,68 +505,72 @@ namespace ZapretLauncher
         void RefreshVpnUi()
         {
             if (exiting) return;
-            bool on = vpnRunning;
+            RefreshPresetTitle();
+            LoadVpnMeasurements();
+            homeRoutesKey = null;
             VpnServer server = CurrentServer;
-            bool ready = on && !VpnSwitching;
-            Text("VpnConnectedServer").Text = server == null ? T("Сервер не добавлен") : Vpn.DisplayName(server.Name);
+            Text("VpnConnectedServer").Text = server == null ? T("Сервер не добавлен") : ServerTitle(server);
+            Text("VpnConnectedServer").ToolTip = server == null ? null : Vpn.DisplayName(server.Name);
             Text("VpnSub").Text = server == null ? T("Добавьте сервер ниже") : T(VpnInfo.ModeName(cfg.VpnMode));
             Text("VpnServerProtection").Text = VpnProtectionStatus();
             RefreshVpnHealthUi();
-            Fade(E<UIElement>("VpnCardOn"), ready ? 1 : 0, TimeSpan.FromMilliseconds(180));
-            Button connect = E<Button>("BtnVpnToggle");
-            connect.Content = T(on || vpnLocked ? "Отключить" : "Подключить");
-            connect.IsEnabled = server != null && !busy;
+            if (lastPicked != null && lastPicked != server)
+            {
+                if (Text("VpnCheckStatus").Text == pickMessage) Text("VpnCheckStatus").Text = "";
+                lastPicked = null;
+            }
             E<Border>("VpnFlagHost").Child = FlagElement(server == null ? null : Vpn.CountryCode(server.Name), 54, 36);            E<FrameworkElement>("VpnHelp").Visibility = !cfg.VpnHelpDone ? Visibility.Visible : Visibility.Collapsed;
             UpdateVpnTimer();
             filling = true;
-            E<ToggleButton>("ChipVpn").IsChecked = ready;
-            E<RadioButton>(cfg.VpnMode == "all" ? "VpnModeAll" : cfg.VpnMode == "ru" ? "VpnModeRu" : "VpnModeSplit").IsChecked = true;
+            E<RadioButton>(RouteEditMode == "all" ? "VpnModeAll" : RouteEditMode == "ru" ? "VpnModeRu" : "VpnModeSplit").IsChecked = true;
             E<CheckBox>("SwVpnAuto").IsChecked = cfg.VpnAutoBest;
             E<CheckBox>("SwVpnKill").IsChecked = cfg.VpnKillSwitch;
             filling = false;
 
             RefreshVpnKillScope();
-            E<Button>("BtnVpnPing").IsEnabled = cfg.VpnServers.Count > 0 && !vpnPinging;
-            E<Button>("BtnVpnBest").IsEnabled = cfg.VpnServers.Count > 1 && !vpnPinging;
-            E<Button>("BtnVpnSpeed").IsEnabled = cfg.VpnServers.Any(s => !Awg.IsAwg(s.Link)) && !vpnPinging && !vpnSpeedTesting;
+            RefreshRouteDraft();
+            var source = cfg.VpnSubscriptions.FirstOrDefault(feed => feed.Id == cfg.VpnAutoSource);
+            string sourceName = cfg.VpnAutoSource == null ? T("Все серверы") : cfg.VpnAutoSource == "" ? T("Ручные ключи") :
+                source == null ? T("Подписка недоступна") : SubscriptionTitle(source);
+            string countries = string.Join(", ", (cfg.VpnAutoCountries ?? new List<string>()).Select(c => T(Vpn.CountryName(c) ?? (c == "" ? "Другие" : c))));
+            Text("VpnAutoSummary").Text = sourceName + (countries.Length == 0 ? "" : " · " + countries) +
+                " · " + T(vpnAutoWaiting ? "Ожидаю восстановления" : cfg.VpnAutoFallback ? "Резерв разрешён" : "Ждать ответа");
             trayState = null;   // значок трея — с меткой VPN или без
-            Text("VpnModeText").Text = T(cfg.VpnMode == "all"
+            Text("VpnModeText").Text = T(RouteEditMode == "all"
                 ? "Весь интернет идёт через сервер VPN. Обход zapret в это время не нужен."
-                : cfg.VpnMode == "ru"
+                : RouteEditMode == "ru"
                 ? "Российские сайты и адреса — напрямую, всё остальное — через VPN. Банки и Госуслуги работают как обычно. Ниже можно добавить сайты и программы, которым всегда нужен VPN."
                 : "Через VPN — только сайты и программы из списка ниже. Discord, YouTube и остальное идут напрямую и через обход, без потери скорости.");
-            E<FrameworkElement>("VpnSplitPanel").Visibility = cfg.VpnMode == "all" ? Visibility.Collapsed : Visibility.Visible;
+            E<FrameworkElement>("VpnSplitPanel").Visibility = RouteEditMode == "all" ? Visibility.Collapsed : Visibility.Visible;
             // в режимах «Россия напрямую» и «Весь трафик» такие сайты и так идут через VPN
-            List<string> uncovered = cfg.VpnMode != "split" ? new List<string>() : UncoveredBlockedSites();
+            List<string> uncovered = RouteEditMode != "split" ? new List<string>() : UncoveredBlockedSites();
             E<FrameworkElement>("VpnBlockedBar").Visibility = uncovered.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             if (uncovered.Count > 0)
                 Text("VpnBlockedText").Text = T("Провайдер блокирует по адресу") + ": " + string.Join(", ", uncovered.Select(T)) + ". " + T("zapret тут не поможет — пустите через VPN");
             Text("VpnListHint").Text = T(VpnSitesKind ? "Например: example.com" : "Например: Spotify.exe");
             if (miVpn != null)
             {
-                miVpn.Text = T(on ? "Выключить VPN" : "Включить VPN");
-                miVpn.Enabled = server != null;
                 miVpnServer.Visible = cfg.VpnServers.Count > 1;   // один сервер — выбирать не из чего
                 miVpnMode.Visible = server != null;
             }
             RenderSubscription();
+            bool canTest = !vpnPinging && !vpnSpeedTesting;
+            E<Button>("BtnVpnMeasurements").IsEnabled = canTest && cfg.VpnServers.Count > 0;
 
             // серверы по странам: сверху вкладки (флаг, страна, сколько серверов), ниже — серверы выбранной страны.
             // При поиске вкладки не мешают: показываются совпадения по всем странам
             E<FrameworkElement>("VpnSearchBox").Visibility = cfg.VpnServers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             string query = E<TextBox>("VpnSearch").Text.Trim();
-            StackPanel servers = E<StackPanel>("VpnServerList");
-            servers.Children.Clear();
+
             // после проверки: неработающие можно скрыть (выбранный сервер виден всегда)
-            int dead = cfg.VpnServers.Count(s => PingOf(s) == -1);
+            int dead = cfg.VpnServers.Count(s => MatchesVpnSource(s) && PingOf(s) == -1);
             ToggleButton hideDead = E<ToggleButton>("VpnHideDead");
             hideDead.Visibility = dead > 0 ? Visibility.Visible : Visibility.Collapsed;
             hideDead.Content = T("Скрыть неработающие") + " (" + dead + ")";
             filling = true;
             hideDead.IsChecked = cfg.VpnHideDead;
             filling = false;
-            HashSet<int> visible = new HashSet<int>(ServerList.Visible(cfg.VpnServers, vpnPing, cfg.VpnSelected, cfg.VpnHideDead));
-            var all = cfg.VpnServers.Select((s, i) => new { s, i, code = Vpn.CountryCode(s.Name) }).Where(x => visible.Contains(x.i) && (vpnSource == null || (x.s.SubscriptionId ?? "") == vpnSource)
+            var all = cfg.VpnServers.Select((s, i) => new { s, i, code = Vpn.CountryCode(s.Name) }).Where(x => MatchesVpnSource(x.s)
                     && (!vpnFavoritesOnly || x.s.Favorite)).ToList();
             var groups = all.GroupBy(x => x.code ?? "").ToList();
             WrapPanel tabs = E<WrapPanel>("VpnTabs");
@@ -573,19 +585,27 @@ namespace ZapretLauncher
                 foreach (var g in groups)
                     tabs.Children.Add(CountryTab(g.Key, g.Count(), g.Key == vpnTab, g.Any(x => x.i == cfg.VpnSelected)));
             }
-            var shown = all.Where(x => query.Length > 0
+            var matching = all.Where(x => query.Length > 0
                     ? x.s.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
+                      || (ServerAlias(x.s) ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
                       || (Vpn.CountryName(x.code) ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
                       || T(Vpn.CountryName(x.code) ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
-                    : !useTabs || (x.code ?? "") == vpnTab)
-                .OrderByDescending(x => x.s.Favorite).ThenBy(x => ServerList.Rank(PingOf(x.s))).ThenBy(x => x.i).ToList();   // работающие — наверх, быстрые первыми
-            foreach (var x in shown) servers.Children.Add(ServerRow(x.s, x.i, x.code));
-            if (shown.Count == 0)
-                servers.Children.Add(cfg.VpnServers.Count == 0
+                    : !useTabs || (x.code ?? "") == vpnTab).ToList();
+            var scoped = matching.Where(x => (!vpnAnsweredOnly || PingOf(x.s) >= 0)
+                    && (!cfg.VpnHideDead || x.i == cfg.VpnSelected || PingOf(x.s) != -1)).Select(x => x.s).ToList();
+            visibleScope = scoped.Where(s => !s.MissingFromSubscription).ToList();
+            DisplayServers(scoped, !canTest);
+            var empty = E<ContentControl>("VpnNoServers");
+            empty.Visibility = scoped.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (scoped.Count == 0)
+                empty.Content = cfg.VpnServers.Count == 0
                     ? EmptyState("", "Серверы не добавлены", "Добавьте подписку или ключ VPN", true)
-                    : EmptyState("", "Ничего не найдено", "Проверьте поиск и выбранные фильтры", true));
+                    : matching.Count > 0
+                        ? EmptyState("", "Серверы скрыты фильтром", vpnAnsweredOnly ? "Отключите «Только ответившие», чтобы увидеть все профили" : "Снимите «Скрыть неработающие», чтобы увидеть результаты проверки", true)
+                        : EmptyState("", "Ничего не найдено", "Проверьте поиск и выбранные фильтры", true);
+            QueueVpnPreview(matching.Select(x => x.s));
 
-            FillPresets(E<StackPanel>("VpnPresets"), cfg.VpnDomains, ToggleVpnPreset);
+            FillPresets(E<StackPanel>("VpnPresets"), RouteEditDomains, ToggleVpnPreset);
 
             RenderVpnList();
         }
@@ -594,10 +614,10 @@ namespace ZapretLauncher
         void RenderVpnList()
         {
             StackPanel items = E<StackPanel>("VpnList");
-            List<string> list = VpnSitesKind ? cfg.VpnDomains : cfg.VpnApps;
+            List<string> list = VpnSitesKind ? RouteEditDomains : RouteEditApps;
             E<FrameworkElement>("VpnListSearchBox").Visibility = list.Count > 8 ? Visibility.Visible : Visibility.Collapsed;
             string query = list.Count > 8 ? E<TextBox>("VpnListSearch").Text.Trim() : "";
-            FillItemList(items, list, query, true, async value => { list.Remove(value); await ApplyVpnChanges(); },
+            FillItemList(items, list, query, true, async value => { list.Remove(value); await SaveRouteEdit(); },
                          VpnSitesKind ? (Func<SitePreset, Task>)ToggleVpnPreset : null);
             if (list.Count == 0)
                 items.Children.Add(VpnSitesKind ? EmptyState("", "Список пуст", "Добавьте сайты, которым нужен VPN", true)

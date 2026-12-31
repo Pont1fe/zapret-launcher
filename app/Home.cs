@@ -27,7 +27,7 @@ namespace ZapretLauncher
 
         public const int GreetNamesMax = 16;   // столько букв крупного заголовка помещается в строку: «Discord, YouTube» — да, «steamcommunity.com» — уже нет
 
-        public static string FailingNames(List<SiteResult> res) { return res == null ? "" : string.Join(", ", res.Where(r => !r.Ok).Select(r => T(r.Name))); }
+        public static string FailingNames(List<SiteResult> res) { return res == null ? "" : string.Join(", ", res.Where(r => !r.Available).Select(r => T(r.Name))); }
 
         // Отступы карточки сайта в сетке: зазор 14 между соседними, у краёв — ноль, все ширины равны; между рядами — 14
         public static Thickness SiteCardMargin(int n, int columns, int count)

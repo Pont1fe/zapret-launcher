@@ -44,6 +44,8 @@ scoop install zapret-launcher
 
 ## What it does
 
+The robot on Home shows connection status. Click it to check sites or find out why traffic is paused. Use the controls beside it to change the accent color or pause motion. The Network graph includes VPN traffic. The VPN graph uses the tunnel’s own counters.
+
 ### 🛡️ Bypass without the hassle
 - **One button** and bypass is on. winws runs without a console window, the launcher lives in the tray.
 - **Automatic strategy search**: tests every strategy against Discord, YouTube, YouTube video and Telegram and turns on the best one, with live progress on the card.
@@ -54,8 +56,10 @@ scoop install zapret-launcher
 ### 🌍 Built-in VPN (new in 4.0)
 - Paste a **vless / vmess / trojan / ss / hysteria2 / tuic** key, a subscription URL — or just **scan a QR code** from an image or straight from the screen.
 - **Smart routing**: only the sites and apps you choose go through the VPN, or everything except Russian sites (“Russia direct” mode).
-- **Real server check**: a real page is opened through every server, not just a ping. Working servers go on top, dead ones can be hidden; “Pick the fastest”, a speed test in Mbit/s and automatic failover to another server.
-- **Never bypass the VPN**: Windows keeps protection active across core crashes and reconnection. Split mode pauses only the selected apps when every app rule specifies an existing executable path and there are no site rules. The firewall uses broad blocking when the VPN is down for domain rules, app names without paths and the other VPN modes. Explicitly switching VPN off or quitting the launcher removes protection.
+- **Server checks** open a page through each server. Filter the list, hide unresponsive servers and choose by response time or measured download speed. Automatic failover can switch to another server.
+- **App routes** on Home show rules and explain why traffic is paused. Preview how pending VPN rules would affect a domain without contacting the site.
+- **Never bypass the VPN** uses the full paths of the selected executables. Check the paths after updating an app. You can also require the expected public IP in the app profile. Explicitly switching VPN off or quitting the launcher removes protection.
+- **Server history** is available from the pencil icon. Give a server a custom name and compare its successful checks, latency and speed over 7 and 30 days.
 - Servers grouped by country with flags, subscription traffic and expiry, a speed graph and a live list of connections.
 - Keys with the **xhttp** transport work through the Xray core, downloaded automatically.
 - **AmneziaWG** servers, Amnezia Premium included: add the file from the Amnezia app (“Configuration files”) with the “AmneziaWG file…” button; the AmneziaWG core downloads itself.
@@ -74,6 +78,8 @@ scoop install zapret-launcher
 - Russian and English interface; uninstall from Windows “Installed apps”.
 
 ## Build from source
+
+The [development journal](docs/DEVELOPMENT.md) covers the Windows build, feature acceptance criteria, known issues and test results in Russian.
 
 Only Windows 10/11 is required — the C# compiler of .NET Framework 4.8 that ships with Windows is used:
 

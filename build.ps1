@@ -4,11 +4,13 @@ param([switch]$InstallerOnly, [switch]$TestBuild)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $root = $PSScriptRoot
-$dist = Join-Path $root $(if ($TestBuild) { 'dist\4.1.4-test' } else { 'dist' })
+$dist = Join-Path $root $(if ($TestBuild) { 'dist\4.4.0-test' } else { 'dist' })
 $testDefine = @()
 if ($TestBuild) { $testDefine = @('/define:TEST_BUILD') }
-$obj = Join-Path $root 'obj'
-New-Item -ItemType Directory -Force $dist, $obj | Out-Null
+$cache = Join-Path $root 'obj'
+$obj = Join-Path $cache $(if ($TestBuild) { 'test' } else { 'stable' })
+[void][IO.Directory]::CreateDirectory($dist)
+[void][IO.Directory]::CreateDirectory($obj)
 $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $csc = Join-Path $fw 'csc.exe'
 $wpf = Join-Path $fw 'WPF'
@@ -64,7 +66,8 @@ foreach ($fr in $frames) { $w.Write($fr) }
 $w.Close()
 
 function Invoke-Csc([string[]]$CscArgs) {
-    & $csc /nologo /target:winexe /optimize+ /codepage:65001 /platform:anycpu $CscArgs
+    # Помощник, лаунчер и установщик должны использовать один канал.
+    & $csc /nologo /target:winexe /optimize+ /codepage:65001 /platform:anycpu $testDefine $CscArgs
     if ($LASTEXITCODE -ne 0) { throw "csc завершился с кодом $LASTEXITCODE" }
 }
 
@@ -74,20 +77,30 @@ if (-not $InstallerOnly) {
 # ZXing.Net — чтение QR-кодов (ключи VPN с картинки или экрана). Версия и контрольная сумма закреплены; библиотека встраивается в exe
 $zxingVersion = '0.16.11'
 $zxingSha = '7D39234D668E558B3D374D18116ED57021D7C0DF482801F1E1DB4F1DB9314EC3'
-$zxingDll = Join-Path $obj 'zxing.dll'
-if (-not (Test-Path $zxingDll)) {
-    $pkg = Join-Path $obj 'zxing.nupkg'
-    Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/zxing.net/$zxingVersion/zxing.net.$zxingVersion.nupkg" -OutFile $pkg -UseBasicParsing
-    if ((Get-FileHash $pkg -Algorithm SHA256).Hash -ne $zxingSha) { Remove-Item $pkg; throw "Контрольная сумма ZXing.Net не совпала" }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zipFile = [IO.Compression.ZipFile]::OpenRead($pkg)
-    try { [IO.Compression.ZipFileExtensions]::ExtractToFile(($zipFile.Entries | Where-Object { $_.FullName -eq 'lib/net48/zxing.dll' }), $zxingDll, $true) } finally { $zipFile.Dispose() }
-    Remove-Item $pkg
+$zxingDll = Join-Path $cache 'zxing.dll'
+if (-not [IO.File]::Exists($zxingDll)) {
+    # При параллельной сборке каналов публикуем в общий кэш только полностью извлечённую DLL.
+    $staging = Join-Path $obj ('zxing-' + [Guid]::NewGuid().ToString('N'))
+    $pkg = "$staging.nupkg"
+    $pending = "$staging.dll"
+    try {
+        Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/zxing.net/$zxingVersion/zxing.net.$zxingVersion.nupkg" -OutFile $pkg -UseBasicParsing
+        if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash -ne $zxingSha) { throw "Контрольная сумма ZXing.Net не совпала" }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zipFile = [IO.Compression.ZipFile]::OpenRead($pkg)
+        try { [IO.Compression.ZipFileExtensions]::ExtractToFile($zipFile.GetEntry('lib/net48/zxing.dll'), $pending) }
+        finally { $zipFile.Dispose() }
+        try { [IO.File]::Move($pending, $zxingDll) }
+        catch [IO.IOException] { if (-not [IO.File]::Exists($zxingDll)) { throw } }
+    } finally {
+        [IO.File]::Delete($pending)
+        [IO.File]::Delete($pkg)
+    }
 }
 
 # Помощник для меню в панели задач (без прав администратора) — встраивается в лаунчер, тот кладёт его рядом с собой
 $helperExe = Join-Path $obj 'ZapretLauncherCmd.exe'
-Invoke-Csc @("/out:$helperExe", "/win32icon:$ico", "/win32manifest:$(Join-Path $root 'helper\app.manifest')", (Join-Path $root 'helper\Cmd.cs')) + $testDefine
+Invoke-Csc @("/out:$helperExe", "/win32icon:$ico", "/win32manifest:$(Join-Path $root 'helper\app.manifest')", (Join-Path $root 'helper\Cmd.cs'))
 
 # Лаунчер
 # флаги стран для списка серверов VPN (flagcdn.com, изображения флагов — общественное достояние)
@@ -101,22 +114,25 @@ Invoke-Csc (@(
     '/r:System.Web.Extensions.dll', '/r:Microsoft.CSharp.dll', '/r:System.Core.dll',
     "/resource:$(Join-Path $app 'ui.xaml'),ui.xaml", "/resource:$(Join-Path $app 'styles.xaml'),styles.xaml", "/resource:$(Join-Path $app 'flyout.xaml'),flyout.xaml",
     (Join-Path $app '*.cs')
-) + $flagArgs + $testDefine)
+) + $flagArgs)
 }
 elseif (-not (Test-Path $launcherExe)) { throw "Нет $launcherExe — сначала соберите лаунчер" }
 
 # Установщик (внутри — только что собранный лаунчер) получает ту же версию
 $binaryVersion = [Reflection.AssemblyName]::GetAssemblyName($launcherExe).Version.ToString(4)
 $version = $binaryVersion -replace '\.0$', ''
-$fileVersion = (Get-Item $launcherExe).VersionInfo.FileVersion
+$info = (Get-Item -LiteralPath $launcherExe).VersionInfo
+$fileVersion = $info.FileVersion
+$expected = if ($TestBuild) { "$version-test" } else { $version }
+if ($info.ProductVersion -ne $expected) { throw "Неверный канал лаунчера. Ожидалась версия $expected, получена $($info.ProductVersion)." }
 $setupVersion = Join-Path $obj 'SetupVersion.cs'
 [IO.File]::WriteAllText($setupVersion, "[assembly: System.Reflection.AssemblyVersion(`"$binaryVersion`")]`n[assembly: System.Reflection.AssemblyFileVersion(`"$fileVersion`")]`n")
 $inst = Join-Path $root 'installer'
 $setupName = if ($TestBuild) { "ZapretLauncherSetup-$version-test.exe" } else { "ZapretLauncherSetup.exe" }
-Invoke-Csc (@(
+Invoke-Csc @(
     "/out:$(Join-Path $dist $setupName)", "/win32icon:$ico", "/win32manifest:$(Join-Path $inst 'app.manifest')",
     '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Management.dll', '/r:Microsoft.CSharp.dll', '/r:System.Core.dll',
     "/resource:$launcherExe,ZapretLauncher.exe",
     (Join-Path $inst 'Setup.cs'), (Join-Path $app 'InstallDirectorySecurity.cs'), $setupVersion
-) + $testDefine)
+)
 Get-ChildItem $dist -Filter *.exe | Select-Object Name, Length, @{ n = 'Version'; e = { $_.VersionInfo.FileVersion } }

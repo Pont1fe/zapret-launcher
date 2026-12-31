@@ -15,6 +15,7 @@ namespace ZapretLauncher
     public class VpnServer
     {
         public string Name { get; set; }
+        public string Alias { get; set; }
         public string Link { get; set; }
         public string SubscriptionId { get; set; }
         public bool Favorite { get; set; }
@@ -236,6 +237,11 @@ namespace ZapretLauncher
         // Конфигурация Xray: SOCKS на 127.0.0.1:port → сервер vless с транспортом xhttp
         public static string BuildXrayConfig(string link, int port)
         {
+            return XrayClientConfig(link, port, false);
+        }
+
+        static string XrayClientConfig(string link, int port, bool probeTcp)
+        {
             Uri u = new Uri(link.Split('#')[0]);
             Dictionary<string, string> q = Query(u);
             string host = u.Host.Trim('[', ']');
@@ -266,7 +272,8 @@ namespace ZapretLauncher
                 try { parsed = new JavaScriptSerializer().DeserializeObject(extra); } catch { }
                 if (parsed != null) xhttp["extra"] = parsed;
             }
-            stream["xhttpSettings"] = xhttp;
+            if (probeTcp) stream["network"] = "tcp";
+            else stream["xhttpSettings"] = xhttp;
             Dictionary<string, object> cfg = new Dictionary<string, object>
             {
                 { "log", new Dictionary<string, object> { { "loglevel", "warning" }, { "error", Path.Combine(Dir, "xray.log") } } },
@@ -601,35 +608,6 @@ namespace ZapretLauncher
         // ---------- Пинг серверов ----------
         public const int PingUdp = -2;   // hysteria2 и tuic работают по UDP — TCP-пинг к ним ничего не скажет
 
-        // Время TCP-соединения с сервером (мс); -1 — не отвечает
-        public static async Task<int> Ping(VpnServer server)
-        {
-            if (Awg.IsAwg(server.Link) || WireGuard.IsLink(server.Link)) return PingUdp;   // AmneziaWG — тоже UDP
-            Dictionary<string, object> o;
-            try { o = BuildOutbound(server.Link); } catch { return -1; }
-            string type = (string)o["type"];
-            if (type == "hysteria2" || type == "tuic") return PingUdp;
-            string host = (string)o["server"];
-            int port = (int)o["server_port"];
-            if (NeedsXray(server.Link))   // в outbound — локальный Xray, пингуем сам сервер
-            {
-                Uri u = new Uri(server.Link.Split('#')[0]);
-                host = u.Host.Trim('[', ']');
-                port = u.Port > 0 ? u.Port : 443;
-            }
-            try
-            {
-                using (System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient())
-                {
-                    Stopwatch sw = Stopwatch.StartNew();
-                    Task connect = c.ConnectAsync(host, port);
-                    if (await Task.WhenAny(connect, Task.Delay(3000)) != connect || connect.IsFaulted) return -1;
-                    return (int)sw.ElapsedMilliseconds;
-                }
-            }
-            catch { return -1; }
-        }
-
         // ---------- Статистика трафика (Clash API ядра, только для лаунчера: 127.0.0.1 и секретный ключ) ----------
         static int apiPort;
         static string apiSecret;
@@ -646,6 +624,7 @@ namespace ZapretLauncher
 
         // ---------- Честная проверка серверов: настоящий запрос через каждый сервер ----------
         public const string TestUrl = "https://www.gstatic.com/generate_204";
+        const string BackupProbeUrl = "https://www.cloudflare.com/cdn-cgi/trace";
 
         static async Task<string> ApiGet(int port, string secret, string path, int timeoutMs)
         {
@@ -660,11 +639,11 @@ namespace ZapretLauncher
         }
 
         // Задержка запроса через сервер (мс), -1 — сайт через него не открылся
-        static async Task<int> Delay(int port, string secret, string outbound)
+        static async Task<int> Delay(int port, string secret, string outbound, string target = TestUrl)
         {
             try
             {
-                string json = await ApiGet(port, secret, "/proxies/" + outbound + "/delay?timeout=6000&url=" + Uri.EscapeDataString(TestUrl), 8000);
+                string json = await ApiGet(port, secret, "/proxies/" + outbound + "/delay?timeout=6000&url=" + Uri.EscapeDataString(target), 8000);
                 if (json == null) return -1;
                 Dictionary<string, object> d = new JavaScriptSerializer().DeserializeObject(json) as Dictionary<string, object>;
                 object v;
@@ -677,31 +656,63 @@ namespace ZapretLauncher
         // Для серверов xhttp на время проверки поднимается свой Xray, и запрос идёт через него
         public static async Task<int[]> Delays(IList<VpnServer> servers)
         {
+            return await ProbeDelays(servers, false);
+        }
+
+        internal static bool AlternateXray(string link)
+        {
+            if (string.IsNullOrEmpty(link) || !link.StartsWith("vless://", StringComparison.OrdinalIgnoreCase)) return false;
+            try
+            {
+                var query = Query(new Uri(link.Split('#')[0]));
+                string type = Get(query, "type", "tcp").ToLowerInvariant();
+                return (type == "tcp" || type == "raw") && Get(query, "headerType", "none") == "none";
+            }
+            catch { return false; }
+        }
+
+        internal static async Task<int[]> ProbeDelays(IList<VpnServer> servers, bool confirm, System.Threading.CancellationToken cancel = default(System.Threading.CancellationToken))
+        {
             // у каждого xhttp-сервера свой процесс Xray: на большой подписке их были бы десятки сразу — тогда проверяем по 10 серверов
             if (servers.Count > 10 && servers.Count(s => NeedsXray(s.Link)) > 8)
             {
                 List<int> all = new List<int>();
-                for (int i = 0; i < servers.Count; i += 10) all.AddRange(await Delays(servers.Skip(i).Take(10).ToList()));
+                for (int i = 0; i < servers.Count; i += 10) all.AddRange(await ProbeDelays(servers.Skip(i).Take(10).ToList(), confirm, cancel));
                 return all.ToArray();
             }
             int[] result = new int[servers.Count];
             // AmneziaWG через тестовое ядро sing-box не проверить — у таких серверов «UDP», как у hysteria2
             for (int i = 0; i < servers.Count; i++) if (Awg.IsAwg(servers[i].Link)) result[i] = PingUdp;
             if (servers.All(s => Awg.IsAwg(s.Link))) return result;
+            cancel.ThrowIfCancellationRequested();
             await InstallTestCores(servers);
+            cancel.ThrowIfCancellationRequested();
+            if (confirm && servers.Any(s => AlternateXray(s.Link)) && XrayVersion == null)
+                await InstallXray(await XrayLatest());
             List<int> tested = new List<int>();
             List<Process> xrays = new List<Process>();
-            List<object> outbounds = TestOutbounds(servers, tested, xrays);
-            for (int i = 0; i < servers.Count; i++) if (!Awg.IsAwg(servers[i].Link) && !tested.Contains(i)) result[i] = -1;
-            if (tested.Count == 0) { KillAll(xrays); return result; }
-            int port = FreePort();
-            string secret = Guid.NewGuid().ToString("N");
-            Process proc = StartTestCore("test.json", TestConfig(outbounds, null, null, port, secret));
+            Process proc = null;
             try
             {
-                if (!await WaitTestCore(proc, port, secret)) { foreach (int k in tested) result[k] = await Ping(servers[k]); return result; }   // запасной вариант — обычный пинг
-                int[] ms = await Task.WhenAll(tested.Select(i => Delay(port, secret, "s" + i)));
-                for (int j = 0; j < tested.Count; j++) result[tested[j]] = ms[j];
+                List<object> outbounds = TestOutbounds(servers, tested, xrays, confirm);
+                for (int i = 0; i < servers.Count; i++) if (!Awg.IsAwg(servers[i].Link) && !tested.Contains(i))
+                    result[i] = ServerList.Unconfirmed;
+                if (tested.Count == 0) return result;
+                int port = FreePort();
+                string secret = Guid.NewGuid().ToString("N");
+                cancel.ThrowIfCancellationRequested();
+                proc = StartTestCore("test.json", TestConfig(outbounds, null, null, port, secret));
+                using (cancel.Register(() => StopTestCore(proc)))
+                {
+                    if (!await WaitTestCore(proc, port, secret))
+                    {
+                        foreach (int i in tested) result[i] = ServerList.Unconfirmed;
+                        return result;
+                    }
+                    string target = confirm ? BackupProbeUrl : TestUrl;
+                    int[] ms = await Task.WhenAll(tested.Select(i => Delay(port, secret, "s" + i, target)));
+                    for (int j = 0; j < tested.Count; j++) result[tested[j]] = ms[j];
+                }
             }
             finally { StopTestCore(proc); KillAll(xrays); }
             return result;
@@ -714,16 +725,16 @@ namespace ZapretLauncher
         }
 
         // Выходы тестового ядра: s0, s1… по индексу сервера; для xhttp — свой Xray. AmneziaWG и ключи с ошибкой — не в tested
-        static List<object> TestOutbounds(IList<VpnServer> servers, List<int> tested, List<Process> xrays)
+        static List<object> TestOutbounds(IList<VpnServer> servers, List<int> tested, List<Process> xrays, bool confirm = false)
         {
             List<object> outbounds = new List<object>();
             for (int i = 0; i < servers.Count; i++)
             {
                 Dictionary<string, object> o;
                 if (Awg.IsAwg(servers[i].Link)) continue;
-                if (NeedsXray(servers[i].Link))
+                if (NeedsXray(servers[i].Link) || (confirm && AlternateXray(servers[i].Link)))
                 {
-                    Process xr = StartTestXray(servers[i].Link, i, out o);
+                    Process xr = StartTestXray(servers[i].Link, i, out o, confirm);
                     if (xr == null) continue;
                     xrays.Add(xr);
                 }
@@ -812,7 +823,7 @@ namespace ZapretLauncher
                 if (proc.HasExited) return false;
                 try { if (await ApiGet(port, secret, "/version", 500) != null) return true; } catch { }
             }
-            return !proc.HasExited;
+            return false;   // отсутствие ответа API не подтверждает запуск ядра
         }
 
         // ---------- Скорость серверов ----------
@@ -820,32 +831,48 @@ namespace ZapretLauncher
 
         // Скорость загрузки через серверы (Мбит/с), по очереди: у каждого сервера в тестовом ядре свой локальный прокси.
         // -1 — через сервер не скачалось. progress — после каждого сервера (индекс в servers, результат). Работающий VPN не трогается
-        public static async Task<double[]> Speeds(IList<VpnServer> servers, int seconds, Action<int, double> progress)
+        public static async Task<double[]> Speeds(IList<VpnServer> servers, int seconds, Action<int, double> progress, int parallel = 1)
+        {
+            return await MeasureSpeed(servers, seconds, progress, parallel, System.Threading.CancellationToken.None);
+        }
+
+        internal static async Task<double[]> MeasureSpeed(IList<VpnServer> servers, int seconds, Action<int, double> progress, int parallel, System.Threading.CancellationToken cancel)
         {
             double[] result = Enumerable.Repeat(-1.0, servers.Count).ToArray();
+            cancel.ThrowIfCancellationRequested();
             await InstallTestCores(servers);
+            cancel.ThrowIfCancellationRequested();
             List<int> tested = new List<int>();
             List<Process> xrays = new List<Process>();
-            List<object> outbounds = TestOutbounds(servers, tested, xrays);
-            if (tested.Count == 0) { KillAll(xrays); return result; }
-            Dictionary<int, int> ports = new Dictionary<int, int>();
-            List<object> inbounds = new List<object>(), rules = new List<object>();
-            foreach (int i in tested)
-            {
-                ports[i] = FreePort();
-                inbounds.Add(new Dictionary<string, object> { { "type", "mixed" }, { "tag", "in" + i }, { "listen", "127.0.0.1" }, { "listen_port", ports[i] } });
-                rules.Add(new Dictionary<string, object> { { "inbound", new[] { "in" + i } }, { "outbound", "s" + i } });
-            }
-            int port = FreePort();
-            string secret = Guid.NewGuid().ToString("N");
-            Process proc = StartTestCore("speed.json", TestConfig(outbounds, inbounds, rules, port, secret));
+            Process proc = null;
             try
             {
-                if (!await WaitTestCore(proc, port, secret)) return result;
+                List<object> outbounds = TestOutbounds(servers, tested, xrays);
+                if (tested.Count == 0) return result;
+                Dictionary<int, int> ports = new Dictionary<int, int>();
+                List<object> inbounds = new List<object>(), rules = new List<object>();
                 foreach (int i in tested)
                 {
-                    result[i] = await Download(ports[i], seconds);
-                    if (progress != null) progress(i, result[i]);
+                    ports[i] = FreePort();
+                    inbounds.Add(new Dictionary<string, object> { { "type", "mixed" }, { "tag", "in" + i }, { "listen", "127.0.0.1" }, { "listen_port", ports[i] } });
+                    rules.Add(new Dictionary<string, object> { { "inbound", new[] { "in" + i } }, { "outbound", "s" + i } });
+                }
+                int port = FreePort();
+                string secret = Guid.NewGuid().ToString("N");
+                cancel.ThrowIfCancellationRequested();
+                proc = StartTestCore("speed.json", TestConfig(outbounds, inbounds, rules, port, secret));
+                using (cancel.Register(() => StopTestCore(proc)))
+                {
+                    if (!await WaitTestCore(proc, port, secret)) return result;
+                    for (int first = 0; first < tested.Count; first += parallel)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        await Task.WhenAll(tested.Skip(first).Take(parallel).Select(async i =>
+                        {
+                            result[i] = await Download(ports[i], seconds);
+                            if (!cancel.IsCancellationRequested && progress != null) progress(i, result[i]);
+                        }));
+                    }
                 }
             }
             finally { StopTestCore(proc); KillAll(xrays); }
@@ -889,14 +916,14 @@ namespace ZapretLauncher
         static void KillAll(IEnumerable<Process> procs) { foreach (Process p in procs) StopTestCore(p); }
 
         // Временный Xray для проверки одного сервера xhttp: SOCKS на свободном порту; outbound — как до него дойти из тестового ядра
-        static Process StartTestXray(string link, int index, out Dictionary<string, object> outbound)
+        static Process StartTestXray(string link, int index, out Dictionary<string, object> outbound, bool confirm = false)
         {
             outbound = null;
             try
             {
                 int port = FreePort();
                 string path = Path.Combine(Dir, "xray-test-" + index + ".json");
-                Util.WritePrivateText(path, BuildXrayConfig(link, port));
+                Util.WritePrivateText(path, XrayClientConfig(link, port, confirm && AlternateXray(link)));
                 Process p = StartTestProcess(XrayExe, "run -c \"" + path + "\"");
                 outbound = new Dictionary<string, object> { { "type", "socks" }, { "server", "127.0.0.1" }, { "server_port", port }, { "version", "5" } };
                 return p;
@@ -905,14 +932,27 @@ namespace ZapretLauncher
         }
 
         // Запрос через явно выбранный выход подключения. Правила TUN и системный HTTP-прокси не участвуют.
-        public static Task<int> VerifyTraffic()
+        // Одна и та же цель на протяжении всей серии. Резервный сайт исказил бы разброс.
+        internal static async Task<int> QualityProbe()
         {
-            if (apiPort > 0) return Delay(apiPort, apiSecret, "proxy");
-            return Awg.Running ? Awg.BoundDelay() : Task.FromResult(-1);
+            int port = apiPort;
+            string secret = apiSecret;
+            if (port <= 0) return Awg.Running ? await Awg.BoundDelay() : -1;
+            return await Delay(port, secret, "proxy");
+        }
+
+        public static async Task<int> VerifyTraffic()
+        {
+            int port = apiPort;
+            string secret = apiSecret;
+            if (port <= 0) return Awg.Running ? await Awg.BoundDelay() : -1;
+            int delay = await Delay(port, secret, "proxy");
+            if (delay >= 0 || port != apiPort || secret != apiSecret) return delay;
+            return await Delay(port, secret, "proxy", BackupProbeUrl);
         }
 
         // Текущие соединения через ядро: сайт, программа, через VPN или напрямую
-        public class Connection { public string Host, Process, ProcessPath, Route, Rule; public long Bytes; public DateTime Start; }
+        public class Connection { public string Host, Process, ProcessPath, Route, Rule, Protocol; public long Bytes; public DateTime Start; }
 
         public static async Task<List<Connection>> Connections()
         {
@@ -921,8 +961,9 @@ namespace ZapretLauncher
             try
             {
                 int port = apiPort;
-                string json = await ApiGet(port, apiSecret, "/connections", 2000);
-                if (port != apiPort || json == null) return null;
+                string secret = apiSecret;
+                string json = await ApiGet(port, secret, "/connections", 2000);
+                if (port != apiPort || secret != apiSecret || json == null) return null;
                 var d = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json) as Dictionary<string, object>;
                 object value;
                 object[] conns = d != null && d.TryGetValue("connections", out value) ? value as object[] : null;
@@ -943,6 +984,7 @@ namespace ZapretLauncher
                     {
                         Host = host + (S(m, "destinationPort").Length > 0 && S(m, "destinationPort") != "443" && S(m, "destinationPort") != "80" ? ":" + S(m, "destinationPort") : ""),
                         Process = proc, ProcessPath = S(m, "processPath"), Route = ConnectionRoute(chains), Rule = S(c, "rule"),
+                        Protocol = S(m, "network").ToUpperInvariant(),
                         Bytes = Convert.ToInt64(c.ContainsKey("download") ? c["download"] : 0) + Convert.ToInt64(c.ContainsKey("upload") ? c["upload"] : 0),
                         Start = start,
                     });
@@ -1062,7 +1104,7 @@ namespace ZapretLauncher
         // ---------- Конфигурация ----------
         // split — через VPN только выбранные домены и программы; ru — российское напрямую, остальное через VPN; all — весь трафик через VPN
         const string RuleSetBase = "https://raw.githubusercontent.com/SagerNet/";
-        static readonly string[] RuSuffixes = { ".ru", ".su", ".xn--p1ai" };   // .рф
+        internal static readonly string[] RuSuffixes = { ".ru", ".su", ".xn--p1ai" };   // .рф
 
         public static string BuildConfig(VpnServer server, string mode, IList<string> domains, IList<string> apps)
         {
@@ -1253,17 +1295,29 @@ namespace ZapretLauncher
             throw new Exception("Адаптер VPN не появился — подключение отменено");
         }
 
+        internal static void StopProcesses(Process[] processes, int timeout)
+        {
+            foreach (var process in processes)
+                try { if (!process.HasExited) process.Kill(); }
+                catch (InvalidOperationException) { if (!process.HasExited) throw; }
+                catch (System.ComponentModel.Win32Exception) { if (!process.HasExited) throw; }
+            foreach (var process in processes)
+                if (!process.WaitForExit(timeout)) throw new TimeoutException("Ядро VPN не остановилось за отведённое время.");
+        }
+
         public static async Task Stop()
         {
             activeProfileProbe = null;
             Process[] procs = Processes();
             procs = procs.Concat(XrayProcesses()).ToArray();
-            foreach (Process p in procs) { try { p.Kill(); } catch { } }
-            if (procs.Length > 0) await Task.Run(() => { foreach (Process p in procs) { try { p.WaitForExit(5000); } catch { } } });
+            await Task.Run(() => StopProcesses(procs, 5000));
+            await Awg.Stop();
+            for (int i = 0; i < 20 && TunnelReady(); i++) await Task.Delay(100);
+            if (Processes().Length > 0 || XrayProcesses().Length > 0 || TunnelReady())
+                throw new InvalidOperationException("VPN всё ещё работает. Проверьте процессы и сетевой адаптер.");
             apiPort = 0;
             xrayPort = 0;
             try { File.Delete(LockMarker); } catch { }
-            await Awg.Stop();
         }
 
         public static string LastLogLine()

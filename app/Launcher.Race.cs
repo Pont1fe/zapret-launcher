@@ -16,7 +16,7 @@ namespace ZapretLauncher
 {
     partial class Launcher
     {
-        class RaceLane { public ScaleTransform Scale; public Border Fill; public StackPanel Dots; public TextBlock Name, Result; }
+        class RaceLane { public ScaleTransform Scale; public Border Fill; public StackPanel Dots; public TextBlock Name, Result; public bool Running; }
         readonly List<RaceLane> raceLanes = new List<RaceLane>();
         int raceLeader = -1;
         DispatcherTimer raceHide;
@@ -91,7 +91,18 @@ namespace ZapretLauncher
             l.Name.FontWeight = FontWeights.SemiBold;
             l.Name.SetResourceReference(TextBlock.ForegroundProperty, "Text");
             l.Result.Text = T("бежит…");
-            if (!SystemParameters.ClientAreaAnimation) { l.Scale.ScaleX = 0.35; return; }
+            l.Running = true;
+            AnimateRaceLane(l);
+        }
+
+        void AnimateRaceLane(RaceLane l)
+        {
+            if (!HomeMotionActive)
+            {
+                l.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                l.Scale.ScaleX = 0.35;
+                return;
+            }
             l.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.08, 0.6, new Duration(TimeSpan.FromMilliseconds(700)))
                 { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } });
         }
@@ -131,10 +142,11 @@ namespace ZapretLauncher
 
         void Finish(RaceLane l, double to, bool failed)
         {
+            l.Running = false;
             l.Name.FontWeight = FontWeights.Normal;
             l.Name.SetResourceReference(TextBlock.ForegroundProperty, "TextSub");
             l.Fill.SetResourceReference(Border.BackgroundProperty, failed ? "Fail" : "Accent");
-            l.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(to, new Duration(TimeSpan.FromMilliseconds(SystemParameters.ClientAreaAnimation ? 450 : 0)))
+            l.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(to, new Duration(TimeSpan.FromMilliseconds(HomeMotionActive ? 450 : 0)))
                 { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
@@ -149,7 +161,7 @@ namespace ZapretLauncher
         // Финиш: победитель крупно, через несколько секунд — обычный ряд главной
         void RaceEnd(string winner, bool stopped)
         {
-            foreach (RaceLane l in raceLanes.Where(x => x.Result.Text == T("бежит…"))) { Finish(l, 0, false); l.Result.Text = ""; }
+            foreach (RaceLane l in raceLanes.Where(x => x.Running)) { Finish(l, 0, false); l.Result.Text = ""; }
             Text("RaceTitle").Text = T(stopped ? "Подбор остановлен" : "Финиш");
             Text("RaceLeader").Text = winner != null ? T("Победила") + " " + T(Zapret.Title(winner)) + " — " + T("включаю её") : T("Ни одна стратегия не открыла сайты — оставляю прежнюю");
             if (raceHide == null)
@@ -161,7 +173,7 @@ namespace ZapretLauncher
                     E<FrameworkElement>("PickRace").Visibility = Visibility.Collapsed;
                     FrameworkElement row = E<FrameworkElement>("HomeRow3");
                     row.Opacity = 0;
-                    row.Visibility = Visibility.Visible;
+                    ApplyHomeLayout();
                     Fade(row, 1, TimeSpan.FromMilliseconds(220));
                 };
             }

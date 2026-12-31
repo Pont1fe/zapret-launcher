@@ -53,9 +53,22 @@ namespace ZapretLauncher
             siteCheckDue = DateTime.MaxValue;
             siteChecking = true;
             BuildSitePanel();
+            string testedStrategy = cfg.Strategy;
+            string testedNetwork = ProfileNetwork;
+            int testedTunnel = vpnHealthGeneration;
+            var previous = siteResults;
+            Func<bool> changed = () => testedNetwork != ProfileNetwork || testedStrategy != cfg.Strategy ||
+                testedTunnel != vpnHealthGeneration;
             List<SiteResult> res;
             try { res = await Sites.Test(cfg.Telegram, true, mine: cfg.MySites); }
             finally { siteChecking = false; }
+            if (quitting || exiting) return;
+            if (changed() || previous != siteResults || busy)
+            {
+                if (Zapret.Running && siteCheckDue == DateTime.MaxValue) siteCheckDue = DateTime.Now.AddSeconds(4);
+                BuildSitePanel();
+                return;
+            }
             // ручную проверку показываем и без обхода (видно, что заблокировано); фоновую — только при работающем обходе
             if (health && !Zapret.Running) { siteResults = null; BuildSitePanel(); return; }
             SiteResult control = res.FirstOrDefault(r => r.Name == Sites.Control);
@@ -69,23 +82,26 @@ namespace ZapretLauncher
                 if (h.Count > 16) h.RemoveAt(0);
             }
             // заблокированный по адресу сайт открылся (провайдер снял блокировку или он пошёл через VPN) — снова обычный
-            if (siteResults.Where(r => r.Ok).ToList().Count(r => cfg.BlockedSites.Remove(r.Name)) > 0) cfg.Save();
+            if (siteResults.Where(r => r.Available).ToList().Count(r => cfg.BlockedSites.Remove(r.Name)) > 0) cfg.Save();
             BuildSitePanel();
-            if (control != null && control.Ok) CompareAfterUpdate();
-            if (!health || busy || control == null || !control.Ok) return;   // нет интернета — менять стратегию бессмысленно
+            if (control != null && control.Available) CompareAfterUpdate();
+            if (!health || busy || control == null || !control.Available) return;
 
             // сайты, которые режут по адресу, сторож не считает: новая стратегия их всё равно не откроет.
             // Не считает и сайты, которые сейчас идут через VPN: обход на них не влияет
             // и свои сайты пользователя: из-за одного медленного личного сайта перебирать стратегии нельзя
             List<SiteResult> watched = siteResults.Where(r => !cfg.BlockedSites.Contains(r.Name) && !SiteViaVpn(r.Name) && !cfg.MySites.Contains(r.Name)).ToList();
+            if (testedStrategy == cfg.Strategy && Zapret.Running && watched.Count > 0 && watched.All(s => s.Available))
+                RememberGoodStrategy(testedStrategy);
             int ok = watched.Count(r => r.Ok);
             int expected = baseline.HasValue ? Math.Min(baseline.Value, watched.Count) : watched.Count;
             List<string> failing = watched.Where(r => !r.Ok).Select(r => r.Name).ToList();
             if (ok < expected && failing.Count > 0)
             {
                 // не открылось — сразу перепроверяем эти сайты с запасом по времени: чаще всего это разовый сбой, а не блокировка
+                var checkedSites = siteResults;
                 List<SiteResult> recovered = (await Sites.Retest(failing, cfg.Telegram)).Where(r => r.Ok).ToList();
-                if (busy || !Zapret.Running) return;   // пока перепроверяли, обход перезапустили или выключили — эти данные уже не о нём
+                if (busy || quitting || exiting || siteChecking || changed() || checkedSites != siteResults || !Zapret.Running) return;
                 foreach (SiteResult again in recovered)
                 {
                     ok++;
@@ -197,12 +213,18 @@ namespace ZapretLauncher
         // ---------- Подбор стратегии ----------
         class PickBest { public string File; public int Ok, Total, Score; }
 
+        const string PickVpnUnavailable = "Подбор не завершён: проверочный запрос через VPN не прошёл. Текущая стратегия сохранена.";
+
         // favoritesOnly — быстрый подбор: только стратегии со звёздочкой
         async Task<PickBest> AutoPick(bool stopAtFirstPerfect, bool favoritesOnly = false, Action<string> progress = null, System.Threading.CancellationToken cancellation = default(System.Threading.CancellationToken))
         {
             List<string> strategies = Zapret.Strategies();
             if (favoritesOnly) strategies = strategies.Where(s => cfg.Favorites.Contains(s)).ToList();
             if (strategies.Count == 0) throw new Exception("zapret не установлен");
+            bool vpnWasOn = cfg.VpnOn;
+            if (vpnWasOn && await Vpn.VerifyTraffic() < 0)
+                throw new InvalidOperationException(T(PickVpnUnavailable));
+            cancellation.ThrowIfCancellationRequested();
             string original = cfg.Strategy;
             cancelPick = false;
             picking = true;
@@ -214,6 +236,7 @@ namespace ZapretLauncher
             RaceStart(strategies);
             HashSet<string> seen = new HashSet<string>(), everOk = new HashSet<string>();   // для поиска сайтов, заблокированных по адресу
             int tested = 0;
+            bool vpnCheckFailed = false;
             try
             {
                 for (int i = 0; i < strategies.Count; i++)
@@ -236,7 +259,7 @@ namespace ZapretLauncher
                         try { await StartBypass(true, i > 0); }
                         catch { cfg.PickScores[s] = "0/0/0"; cfg.PickDetails.Remove(s); Log.Write("  " + Zapret.Title(s) + " — не запустилась"); ShowPickProgress(i + 1, strategies.Count); RaceFailed(i, i + 1, strategies.Count); continue; }
                         await Task.Delay(400, cancellation);
-                        res = await Sites.Test(cfg.Telegram, false, 4, cancellation: cancellation);
+                        res = await Sites.Test(cfg.Telegram, false, 12, cancellation: cancellation);
                     }
                     finally { siteChecking = false; }
                     List<SiteResult> okRes = res.Where(r => r.Ok).ToList();
@@ -263,12 +286,22 @@ namespace ZapretLauncher
                         : T("Пока ни одна стратегия не открыла сайты");
                     ShowPickProgress(i + 1, strategies.Count);
                     // «идеальная» — открылось всё, кроме того, что провайдер режет по адресу
-                    if (stopAtFirstPerfect && res.All(r => r.Ok || cfg.BlockedSites.Contains(r.Name))) break;
+                    if (stopAtFirstPerfect && res.All(r => r.Ok || (!vpnWasOn && cfg.BlockedSites.Contains(r.Name)))) break;
                 }
+                if (vpnWasOn && cfg.VpnOn && (best == null || best.Ok < best.Total))
+                    vpnCheckFailed = await Vpn.VerifyTraffic() < 0;
             }
-            finally { picking = false; HidePickProgress(); RaceEnd(best != null && best.Ok > 0 ? best.File : null, cancelPick); }
+            finally { picking = false; HidePickProgress(); RaceEnd(!vpnCheckFailed && best != null && best.Ok > 0 ? best.File : null, cancelPick); }
             Log.Write("Подбор занял " + (int)total.Elapsed.TotalSeconds + " сек.");
-            UpdateBlockedSites(seen, everOk, tested);
+            if (vpnCheckFailed)
+            {
+                cfg.Strategy = original;
+                cfg.Save();
+                await StartBypass(false);
+                UpdateStrategyList();
+                throw new InvalidOperationException(T(PickVpnUnavailable));
+            }
+            UpdateBlockedSites(seen, everOk, vpnWasOn || cfg.VpnOn ? 0 : tested);
             cfg.Strategy = best != null && best.Ok > 0 ? best.File : original;
             cfg.Save();
             await StartBypass(false);

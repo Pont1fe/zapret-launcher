@@ -22,23 +22,55 @@ namespace ZapretLauncher
             return !DateTime.TryParse(Updated, out updated) || (now - updated).TotalHours >= hours;
         }
 
+        // Внутри одной подписки сначала сопоставляем полную ссылку. Метку можно
+        // игнорировать, только если в оставшейся группе одна пара.
+        internal static Dictionary<VpnServer, VpnServer> MatchServers(IEnumerable<VpnServer> previous, IEnumerable<VpnServer> incoming)
+        {
+            var byLink = incoming.GroupBy(s => s.Link, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => new Queue<VpnServer>(g), StringComparer.Ordinal);
+            var matches = new Dictionary<VpnServer, VpnServer>();
+            var unmatched = new List<VpnServer>();
+            foreach (var item in previous)
+            {
+                Queue<VpnServer> exact;
+                if (item.Link != null && byLink.TryGetValue(item.Link, out exact) && exact.Count > 0) matches[item] = exact.Dequeue();
+                else unmatched.Add(item);
+            }
+            var remaining = byLink.Values.SelectMany(q => q).ToLookup(s => VpnAppProfile.ServerId(s.Link));
+            foreach (var pair in unmatched.GroupBy(s => VpnAppProfile.ServerId(s.Link)))
+            {
+                if (pair.Key == null || pair.Count() != 1) continue;
+                var options = remaining[pair.Key];
+                if (options.Count() == 1) matches[pair.First()] = options.First();
+            }
+            return matches;
+        }
+
         internal void ReplaceServers(Config cfg, List<VpnServer> servers)
         {
             VpnServer selected = cfg.VpnServers.ElementAtOrDefault(cfg.VpnSelected);
             var links = new HashSet<string>(servers.Select(s => s.Link), StringComparer.Ordinal);
-            var favorites = new HashSet<string>(cfg.VpnServers.Where(s => s.Favorite &&
-                (s.SubscriptionId == Id || (Legacy && string.IsNullOrEmpty(s.SubscriptionId)))).Select(s => s.Link), StringComparer.Ordinal);
+            var previous = cfg.VpnServers.Where(s => s.SubscriptionId == Id || (Legacy &&
+                string.IsNullOrEmpty(s.SubscriptionId) && !Awg.IsAwg(s.Link) && links.Contains(s.Link))).ToList();
+            var matches = MatchServers(previous, servers);
+            VpnServer replacement;
+            if (selected != null && matches.TryGetValue(selected, out replacement)) selected = replacement;
             int index = cfg.VpnServers.FindIndex(s => s.SubscriptionId == Id);
             cfg.VpnServers.RemoveAll(s => s.SubscriptionId == Id || (Legacy &&
                 string.IsNullOrEmpty(s.SubscriptionId) && !Awg.IsAwg(s.Link) && links.Contains(s.Link)));
+            // Личное имя переносим только внутри подписки, без старых ручных ключей Legacy.
+            var originals = matches.ToDictionary(pair => pair.Value, pair => pair.Key);
             foreach (VpnServer server in servers)
             {
+                VpnServer original;
+                originals.TryGetValue(server, out original);
+                server.Alias = original != null && original.SubscriptionId == Id ? original.Alias : null;
+                server.Favorite = original != null && original.Favorite;
                 server.SubscriptionId = Id;
-                server.Favorite = favorites.Contains(server.Link);
             }
             cfg.VpnServers.InsertRange(index < 0 ? cfg.VpnServers.Count : Math.Min(index, cfg.VpnServers.Count), servers);
             if (cfg.VpnOn && selected != null && selected.SubscriptionId == Id &&
-                !servers.Any(server => server.Link == selected.Link))
+                !servers.Contains(selected))
             {
                 selected.MissingFromSubscription = true;
                 cfg.VpnServers.Insert(Math.Max(0, Math.Min(index, cfg.VpnServers.Count)), selected);

@@ -1,7 +1,4 @@
-// Живой талисман — маленький робот рядом с заголовком главной: тёмная голова-экран, светящиеся глаза и огонёк на антенне
-// цвета акцента. Настроение показывают глаза: спокоен — два «окошка»; всё открывается — «^ ^»; проверяет — смотрит
-// по сторонам, бегут точки; что-то сломалось — глаза опущены и жёлтые; обход выключен — тусклые полоски и «z».
-// Открытые глаза моргают. Без анимаций Windows — только смена глаз
+// Талисман главной. Выражение лица и наклон головы видны и при отключённой анимации.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -17,7 +14,7 @@ namespace ZapretLauncher
 {
     partial class Launcher
     {
-        // sleep / busy / sad / calm / happy
+        // Состояние обхода и сайтов. При потере VPN главная отдельно передаёт alert.
         public static string MascotMood(string state, bool checking, bool busy, List<SiteResult> res)
         {
             if (busy || checking) return "busy";
@@ -30,21 +27,20 @@ namespace ZapretLauncher
         public static string MascotTip(string mood)
         {
             return mood == "sleep" ? "Сплю — обход выключен" : mood == "busy" ? "Секунду, проверяю…" : mood == "sad" ? "Что-то не открывается"
-                 : mood == "happy" ? "Всё открывается!" : "Всё спокойно";
+                 : mood == "alert" ? "Нет связи с VPN" : mood == "happy" ? "Всё открывается!" : "Всё спокойно";
         }
 
-        // Корпус одинаково тёмный в обеих темах — светится только экран
-        static readonly Color RobotShell = Color.FromRgb(0x2B, 0x2C, 0x35), RobotPart = Color.FromRgb(0x3A, 0x3B, 0x45), RobotScreen = Color.FromRgb(0x0C, 0x0D, 0x12);
-
         Path robotEyes, robotGlow, robotHead;
+        SolidColorBrush robotTint;
         Ellipse robotLamp, robotLampGlow;
         Ellipse[] robotDots;
         TextBlock mascotZ;
-        Canvas robotFace;
+        Canvas robotFace, robotHalo;
         ScaleTransform mascotBlink;
-        TranslateTransform robotLook, mascotHop, mascotZMove;
+        RotateTransform robotTilt, robotSpin;
+        TranslateTransform robotLook, mascotHop, mascotZMove, robotFloat;
         DispatcherTimer mascotBlinkTimer;
-        string mascotMood, mascotLook;
+        string mascotMood, mascotLook, mascotPlaying;
         readonly Random mascotRnd = new Random();
 
         static Color Mix(Color a, Color b, double t) { return Color.FromRgb((byte)(a.R + (b.R - a.R) * t), (byte)(a.G + (b.G - a.G) * t), (byte)(a.B + (b.B - a.B) * t)); }
@@ -65,9 +61,9 @@ namespace ZapretLauncher
             return e;
         }
 
-        static Rectangle Box(double x, double y, double w, double h, double r, Color c)
+        static Rectangle Box(double x, double y, double w, double h, double r, Brush fill)
         {
-            Rectangle b = new Rectangle { Width = w, Height = h, RadiusX = r, RadiusY = r, Fill = new SolidColorBrush(c) };
+            Rectangle b = new Rectangle { Width = w, Height = h, RadiusX = r, RadiusY = r, Fill = fill };
             Canvas.SetLeft(b, x);
             Canvas.SetTop(b, y);
             return b;
@@ -75,58 +71,93 @@ namespace ZapretLauncher
 
         void BuildMascot()
         {
-            // робот в сетке 100×100 занимает x 8…92, y 2…80 — холст ровно по этим границам, левый край вровень с текстом
-            Canvas frame = new Canvas { Width = 84, Height = 78 };
-            Canvas art = new Canvas { Width = 100, Height = 100, RenderTransform = new TranslateTransform(-8, -2) };
-            Canvas body = new Canvas { Width = 100, Height = 100 };
-            mascotHop = new TranslateTransform();
-            body.RenderTransform = mascotHop;
+            // Координаты макета 240 × 210. Viewbox масштабирует рисунок целиком вместе с ореолом.
+            Canvas art = new Canvas { Width = 240, Height = 210 };
+            robotTint = new SolidColorBrush();
+            Ellipse reflection = new Ellipse { Width = 112, Height = 12, Fill = robotTint, Opacity = 0.17, Effect = new BlurEffect { Radius = 9 } };
+            Canvas.SetLeft(reflection, 65);
+            Canvas.SetTop(reflection, 182);
+            art.Children.Add(reflection);
 
-            body.Children.Add(new Line { X1 = 50, Y1 = 19, X2 = 50, Y2 = 9, Stroke = new SolidColorBrush(RobotPart), StrokeThickness = 3, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
-            robotLampGlow = Dot(50, 7, 7.5);
-            robotLampGlow.Opacity = 0.3;
-            robotLamp = Dot(50, 7, 4.5);
+            robotSpin = new RotateTransform(0, 120, 107);
+            robotHalo = new Canvas { Width = 240, Height = 210, RenderTransform = robotSpin };
+            robotHalo.Children.Add(new Path { Data = new EllipseGeometry(new Point(120, 107), 95, 95),
+                Stroke = robotTint, StrokeThickness = 3, StrokeDashArray = new DoubleCollection { 0.34, 3 }, Opacity = 0.24 });
+            robotHalo.Children.Add(new Path { Data = Geometry.Parse("M33,67 A96,96 0 0 1 75,22 M207,147 A96,96 0 0 1 165,192"),
+                Stroke = robotTint, StrokeThickness = 2.5, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
+            art.Children.Add(robotHalo);
+
+            LinearGradientBrush shell = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0.28, 1),
+                GradientStops = {
+                    new GradientStop(Color.FromRgb(0x98, 0xA5, 0xB6), 0),
+                    new GradientStop(Color.FromRgb(0x57, 0x64, 0x75), 0.19),
+                    new GradientStop(Color.FromRgb(0x30, 0x37, 0x47), 0.58),
+                    new GradientStop(Color.FromRgb(0x1B, 0x21, 0x2F), 1)
+                } };
+            shell.Freeze();
+            robotTilt = new RotateTransform(0, 120, 107);
+            robotFloat = new TranslateTransform();
+            mascotHop = new TranslateTransform();
+            Canvas body = new Canvas { Width = 240, Height = 210, RenderTransform = new TransformGroup { Children = { robotTilt, robotFloat, mascotHop } } };
+            art.Children.Add(body);
+
+            body.Children.Add(Box(116, 28, 8, 28, 4, shell));
+            robotLampGlow = Dot(120, 27, 13);
+            robotLampGlow.Fill = robotTint;
+            robotLampGlow.Effect = new BlurEffect { Radius = 10, KernelType = KernelType.Gaussian };
+            robotLampGlow.Opacity = 0.6;
+            robotLamp = Dot(120, 27, 10);
             body.Children.Add(robotLampGlow);
             body.Children.Add(robotLamp);
-            body.Children.Add(Box(8, 38, 7, 20, 3.5, RobotPart));
-            body.Children.Add(Box(85, 38, 7, 20, 3.5, RobotPart));
-            robotHead = new Path { Data = new RectangleGeometry(new Rect(13, 18, 74, 62), 20, 20), Fill = new SolidColorBrush(RobotShell),
-                                   Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 3, Direction = 270, Opacity = 0.3 } };
+            Brush rim = new SolidColorBrush(Color.FromRgb(0x10, 0x17, 0x20));
+            foreach (double x in new[] { 27.0, 188.0 })
+            {
+                Rectangle ear = Box(x, 84, 25, 46, 10, shell);
+                ear.Stroke = rim;
+                ear.StrokeThickness = 2;
+                body.Children.Add(ear);
+            }
+            body.Children.Add(new Path { Data = Geometry.Parse("M31,98 V115 M209,98 V115"), Stroke = robotTint,
+                StrokeThickness = 3, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
+            robotHead = new Path { Data = new RectangleGeometry(new Rect(39, 49, 162, 118), 44, 44), Fill = shell,
+                Stroke = new SolidColorBrush(Color.FromArgb(153, 0x78, 0x85, 0x95)),
+                Effect = new DropShadowEffect { BlurRadius = 12, ShadowDepth = 5, Direction = 270 } };
             body.Children.Add(robotHead);
-            Rectangle shine = Box(17, 21, 38, 6, 3, Colors.White);
-            shine.Opacity = 0.07;
-            body.Children.Add(shine);
-            body.Children.Add(Box(21, 26, 58, 46, 13, RobotScreen));
+            body.Children.Add(new Path { Data = Geometry.Parse("M63,56 Q120,44 177,56"), Stroke = robotTint, StrokeThickness = 2, Opacity = 0.55 });
 
-            // экран: свечение под глазами, сами глаза, точки «проверяю»; лицо смотрит по сторонам и моргает целиком
-            robotFace = new Canvas();
+            LinearGradientBrush screen = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0.42, 1),
+                GradientStops = {
+                    new GradientStop(Color.FromRgb(0x1D, 0x30, 0x40), 0),
+                    new GradientStop(Color.FromRgb(0x0B, 0x12, 0x1E), 0.5),
+                    new GradientStop(Color.FromRgb(0x08, 0x0C, 0x12), 1)
+                } };
+            body.Children.Add(new Path { Data = new RectangleGeometry(new Rect(49, 60, 142, 94), 35, 35), Fill = screen, Stroke = rim, StrokeThickness = 3 });
+            body.Children.Add(new Path { Data = Geometry.Parse("M55,99 Q55,65 88,65 H156 Q177,65 182,85 Q101,76 55,118 Z"),
+                Fill = new LinearGradientBrush(Color.FromArgb(44, 238, 246, 255), Color.FromArgb(0, 221, 236, 255), 90) });
+            body.Children.Add(new Path { Data = Pair(68, 158, 122, 14, 3, 1.5), Fill = robotTint, Opacity = 0.55 });
+
+            // Глаза и свечение движутся вместе, а индикатор проверки остаётся на месте.
             robotLook = new TranslateTransform();
-            mascotBlink = new ScaleTransform(1, 1, 50, 49);
-            TransformGroup faceMove = new TransformGroup();
-            faceMove.Children.Add(mascotBlink);
-            faceMove.Children.Add(robotLook);
-            robotFace.RenderTransform = faceMove;
-            // ореол: та же форма глаз, размытая — экран «светится», а не обведён рамкой
+            mascotBlink = new ScaleTransform(1, 1, 120, 105);
+            robotFace = new Canvas { RenderTransform = new TransformGroup { Children = { mascotBlink, robotLook } } };
             robotGlow = new Path { StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round, Opacity = 0.75,
-                                   Effect = new BlurEffect { Radius = 6, KernelType = KernelType.Gaussian } };
+                                   Effect = new BlurEffect { Radius = 10, KernelType = KernelType.Gaussian } };
             robotEyes = new Path { StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round };
             robotFace.Children.Add(robotGlow);
             robotFace.Children.Add(robotEyes);
             body.Children.Add(robotFace);
-            robotDots = new[] { Dot(60, 65, 1.8), Dot(66, 65, 1.8), Dot(72, 65, 1.8) };
+            robotDots = new[] { Dot(109, 129, 2.7), Dot(120, 129, 2.7), Dot(131, 129, 2.7) };
             foreach (Ellipse d in robotDots) body.Children.Add(d);
-            art.Children.Add(body);
 
-            mascotZ = new TextBlock { Text = "z", FontSize = 15, FontWeight = FontWeights.Bold };
+            mascotZ = new TextBlock { Text = "z", FontSize = 24, FontWeight = FontWeights.Bold };
             mascotZ.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
             mascotZMove = new TranslateTransform();
             mascotZ.RenderTransform = mascotZMove;
-            Canvas.SetLeft(mascotZ, 60);
-            Canvas.SetTop(mascotZ, -2);
+            Canvas.SetLeft(mascotZ, 146);
+            Canvas.SetTop(mascotZ, 11);
             art.Children.Add(mascotZ);
-            frame.Children.Add(art);
 
-            E<Border>("Mascot").Child = new Viewbox { Child = frame };
+            E<Border>("Mascot").Child = new Viewbox { Child = art };
             mascotBlinkTimer = new DispatcherTimer();
             mascotBlinkTimer.Tick += delegate { Blink(); mascotBlinkTimer.Interval = TimeSpan.FromMilliseconds(2500 + mascotRnd.Next(3500)); };
         }
@@ -134,89 +165,137 @@ namespace ZapretLauncher
         void UpdateMascot(string mood)
         {
             if (robotEyes == null) BuildMascot();
-            E<Border>("Mascot").ToolTip = T(MascotTip(mood));
-            // цвет глаз — акцент темы (грусть — жёлтый); перекрашиваем и при смене темы, даже если настроение то же
-            Color glow = Theme.Color(mood == "sad" ? "Wait" : "Accent");
-            Color eye = Mix(glow, Colors.White, 0.18);
+            E<Border>("Mascot").ToolTip = mood == "alert" ? Text("HomeHeadline").Text : T(MascotTip(mood));
+            bool warning = mood == "alert" || mood == "sad";
+            Color glow = Theme.Color(warning ? "Wait" : "Accent");
             string look = mood + glow + Theme.Dark;
-            bool moodChanged = mood != mascotMood;
-            if (look == mascotLook && !moodChanged) return;
+            if (mascotLook == look) { RefreshMascotMotion(); return; }
+
+            bool react = mascotPlaying != null && mood != mascotMood;
+            mascotMood = mood;
             mascotLook = look;
             ((DropShadowEffect)robotHead.Effect).Color = Theme.Dark ? Colors.Black : Color.FromRgb(0x30, 0x2A, 0x50);
             ((DropShadowEffect)robotHead.Effect).Opacity = Theme.Dark ? 0.5 : 0.25;
-            Color lamp = Theme.Color("Accent");
-            robotLamp.Fill = new SolidColorBrush(mood == "sleep" ? RobotPart : lamp);
-            robotLampGlow.Fill = new SolidColorBrush(lamp);
+            robotTilt.Angle = mood == "alert" ? -7 : 0;
+            robotFloat.Y = mood == "alert" ? 6 : 0;
+            robotLook.Y = mood == "sad" ? 3 : 0;
+            robotHalo.Opacity = mood == "busy" ? 1 : warning || mood == "sleep" ? 0.16 : 0.55;
+
+            robotTint.Color = mood == "sleep" ? Color.FromRgb(0x54, 0x61, 0x72) : glow;
+            Color lamp = robotTint.Color;
+            robotLamp.Fill = new RadialGradientBrush { Center = new Point(0.35, 0.2), GradientOrigin = new Point(0.35, 0.2),
+                RadiusX = 0.75, RadiusY = 0.75, GradientStops = {
+                    new GradientStop(Mix(lamp, Colors.White, mood == "sleep" ? 0.25 : 0.88), 0),
+                    new GradientStop(lamp, 0.55), new GradientStop(Color.FromArgb(153, lamp.R, lamp.G, lamp.B), 1)
+                } };
             robotLampGlow.Visibility = mood == "sleep" ? Visibility.Collapsed : Visibility.Visible;
-            foreach (Ellipse d in robotDots) { d.Fill = new SolidColorBrush(eye); d.Visibility = mood == "busy" ? Visibility.Visible : Visibility.Collapsed; }
-
-            // глаза: «окошки», дуги «^ ^», опущенные трапеции, тусклые полоски
-            SolidColorBrush eyeBrush = new SolidColorBrush(eye), glowBrush = new SolidColorBrush(glow);
-            robotEyes.Fill = robotEyes.Stroke = robotGlow.Fill = robotGlow.Stroke = null;
-            robotEyes.Opacity = 1;
-            if (mood == "happy")
-            {
-                Geometry arcs = Geometry.Parse("M29,51 Q35,41 41,51 M59,51 Q65,41 71,51");
-                robotGlow.Data = arcs; robotGlow.Stroke = glowBrush; robotGlow.StrokeThickness = 9;
-                robotEyes.Data = arcs; robotEyes.Stroke = eyeBrush; robotEyes.StrokeThickness = 5;
-            }
-            else if (mood == "sad")
-            {
-                Geometry droop = Geometry.Parse("M29,47 L41,43 L41,56 Q41,58 39,58 L31,58 Q29,58 29,56 Z M59,43 L71,47 L71,56 Q71,58 69,58 L61,58 Q59,58 59,56 Z");
-                robotGlow.Data = droop; robotGlow.Fill = glowBrush; robotGlow.Stroke = glowBrush; robotGlow.StrokeThickness = 4;
-                robotEyes.Data = droop; robotEyes.Fill = eyeBrush;
-            }
-            else if (mood == "sleep")
-            {
-                robotEyes.Data = Geometry.Parse("M29,51 L41,51 M59,51 L71,51");
-                robotEyes.Stroke = eyeBrush; robotEyes.StrokeThickness = 4; robotEyes.Opacity = 0.45;
-            }
-            else
-            {
-                robotGlow.Data = Pair(28, 58, 40, 14, 18, 6); robotGlow.Fill = glowBrush;
-                robotEyes.Data = Pair(29, 59, 41, 12, 16, 5); robotEyes.Fill = eyeBrush;
-            }
             mascotZ.Visibility = mood == "sleep" ? Visibility.Visible : Visibility.Collapsed;
-            if (!moodChanged) return;
-            bool first = mascotMood == null, anim = SystemParameters.ClientAreaAnimation;
-            mascotMood = mood;
-            bool open = mood == "calm" || mood == "busy" || mood == "sad";
+            Brush eye = new SolidColorBrush(Mix(glow, Colors.White, Theme.Dark ? 0.19 : 0.32));
+            foreach (Ellipse d in robotDots) { d.Fill = eye; d.Visibility = mood == "busy" ? Visibility.Visible : Visibility.Collapsed; }
 
-            // движения: прошлые — снять, новые — по настроению
+            Geometry expression;
+            double stroke = 0;
+            switch (mood)
+            {
+                case "happy":
+                    expression = Geometry.Parse("M76,110 Q87,86 99,110 M141,110 Q152,86 164,110");
+                    stroke = 9;
+                    break;
+                case "alert":
+                    expression = Geometry.Parse("M78,104 L98,96 M142,96 L162,104 M111,128 Q120,119 129,128");
+                    stroke = 7;
+                    break;
+                case "sad":
+                    expression = Geometry.Parse("M78,100 L98,93 V111 Q98,115 94,115 H82 Q78,115 78,111 Z M142,93 L162,100 V111 Q162,115 158,115 H146 Q142,115 142,111 Z");
+                    break;
+                case "sleep":
+                    expression = Geometry.Parse("M76,110 H98 M142,110 H164");
+                    stroke = 6;
+                    break;
+                case "busy":
+                    expression = Pair(80, 148, 91, 12, 25, 6);
+                    break;
+                default:
+                    expression = Pair(77, 145, 90, 18, 28, 8);
+                    break;
+            }
+            robotEyes.Data = robotGlow.Data = expression;
+            robotEyes.StrokeThickness = stroke;
+            robotEyes.Stroke = stroke > 0 ? eye : null;
+            robotEyes.Fill = stroke > 0 ? null : eye;
+            robotEyes.Opacity = mood == "sleep" ? 0.45 : 1;
+            robotGlow.StrokeThickness = stroke + 4;
+            robotGlow.Stroke = robotTint;
+            robotGlow.Fill = stroke > 0 ? null : robotTint;
+            robotGlow.Visibility = mood == "sleep" ? Visibility.Collapsed : Visibility.Visible;
+
+            RefreshMascotMotion();
+            if (!react || mascotPlaying == null) return;
+            // Короткий отклик только при реальной смене настроения, без повтора при возврате на главную.
+            if (mood == "sad")
+                mascotHop.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0, 4, TimeSpan.FromMilliseconds(65))
+                    { AutoReverse = true, RepeatBehavior = new RepeatBehavior(3), FillBehavior = FillBehavior.Stop });
+            else if (mood == "happy" || mood == "alert" || mood == "busy")
+                mascotHop.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, mood == "alert" ? 5 : -7, TimeSpan.FromMilliseconds(145))
+                    { AutoReverse = true, EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop });
+        }
+
+        void RefreshMascotMotion()
+        {
+            if (robotEyes == null) return;
+            string playing = HomeMotionActive ? mascotMood : null;
+            if (playing == mascotPlaying) return;
+            mascotPlaying = playing;
+
+            // Снять и циклы, и незавершённые одноразовые движения. Вернутся базовые значения позы.
+            mascotBlinkTimer.Stop();
+            mascotBlink.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            mascotHop.BeginAnimation(TranslateTransform.XProperty, null);
+            mascotHop.BeginAnimation(TranslateTransform.YProperty, null);
+            robotFloat.BeginAnimation(TranslateTransform.YProperty, null);
+            robotSpin.BeginAnimation(RotateTransform.AngleProperty, null);
             robotLook.BeginAnimation(TranslateTransform.XProperty, null);
-            robotLook.Y = mood == "sad" ? 1.5 : 0;
             robotLampGlow.BeginAnimation(UIElement.OpacityProperty, null);
             foreach (Ellipse d in robotDots) d.BeginAnimation(UIElement.OpacityProperty, null);
             mascotZMove.BeginAnimation(TranslateTransform.YProperty, null);
             mascotZ.BeginAnimation(UIElement.OpacityProperty, null);
-            mascotBlinkTimer.Stop();
-            if (!anim) return;
-            if (mood == "sleep")
+            if (playing == null) return;
+
+            if (playing == "sleep")
             {
-                mascotZMove.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(4, -10, new Duration(TimeSpan.FromSeconds(2.4))) { RepeatBehavior = RepeatBehavior.Forever });
-                mascotZ.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, 0, new Duration(TimeSpan.FromSeconds(2.4))) { RepeatBehavior = RepeatBehavior.Forever });
+                mascotZMove.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(5, -12, TimeSpan.FromSeconds(2.4)) { RepeatBehavior = RepeatBehavior.Forever });
+                mascotZ.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, 0, TimeSpan.FromSeconds(2.4)) { RepeatBehavior = RepeatBehavior.Forever });
+                return;
             }
-            if (mood == "busy")
+            if (playing == "alert") return;
+            if (playing != "sad")
             {
-                // смотрит по сторонам, огонёк мигает, точки загораются по очереди
-                robotLook.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-4, 4, new Duration(TimeSpan.FromMilliseconds(900))) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } });
-                robotLampGlow.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.1, 0.55, new Duration(TimeSpan.FromMilliseconds(500))) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
+                DoubleAnimation hover = new DoubleAnimation(1, -5, TimeSpan.FromSeconds(2.6)) { AutoReverse = true,
+                    RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
+                Timeline.SetDesiredFrameRate(hover, 30);
+                robotFloat.BeginAnimation(TranslateTransform.YProperty, hover);
+            }
+            if (playing == "busy")
+            {
+                robotSpin.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1.7)) { RepeatBehavior = RepeatBehavior.Forever });
+                robotLook.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-11, 11, TimeSpan.FromSeconds(1.4))
+                    { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } });
+                robotLampGlow.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.2, 0.8, TimeSpan.FromMilliseconds(500))
+                    { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
                 for (int i = 0; i < robotDots.Length; i++)
-                    robotDots[i].BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, 0.2, new Duration(TimeSpan.FromMilliseconds(450))) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, BeginTime = TimeSpan.FromMilliseconds(150 * i) });
+                    robotDots[i].BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, 0.2, TimeSpan.FromMilliseconds(450))
+                        { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, BeginTime = TimeSpan.FromMilliseconds(150 * i) });
+                return;
             }
-            if (open) { mascotBlinkTimer.Interval = TimeSpan.FromMilliseconds(1800); mascotBlinkTimer.Start(); }
-            if (first) return;
-            // смена настроения заметна: радость — подпрыгнуть, огорчение — вздрогнуть
-            if (mood == "happy")
-                mascotHop.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, -8, new Duration(TimeSpan.FromMilliseconds(200))) { AutoReverse = true, RepeatBehavior = new RepeatBehavior(2), EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut } });
-            else if (mood == "sad")
-                mascotHop.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0, 3, new Duration(TimeSpan.FromMilliseconds(60))) { AutoReverse = true, RepeatBehavior = new RepeatBehavior(3) });
+            mascotBlinkTimer.Interval = TimeSpan.FromMilliseconds(3000);
+            mascotBlinkTimer.Start();
         }
 
         void Blink()
         {
-            if (!window.IsVisible) return;
-            mascotBlink.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1, 0.1, new Duration(TimeSpan.FromMilliseconds(80))) { AutoReverse = true });
+            if (!HomeMotionActive) { RefreshMascotMotion(); return; }
+            mascotBlink.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1, 0.08, TimeSpan.FromMilliseconds(90))
+                { AutoReverse = true, FillBehavior = FillBehavior.Stop });
         }
     }
 }
